@@ -24,6 +24,7 @@ impl Document {
         self.adopt_js_work();
         self.adopt_scroll_events();
         self.adopt_animation_events();
+        self.note_modulepreloads();
         self.drain_blitz_fetches();
         self.launch_queued_dials();
         self.adopt_dial_completions();
@@ -41,6 +42,7 @@ impl Document {
         };
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
         self.run_task(task);
+        self.retry_pending_module_evals();
         self.pump_blitz_messages();
         if !self.load_fired && !self.world.borrow().doc().parser_active {
             let _ = self.check_load_after_task();
@@ -569,7 +571,7 @@ impl Document {
         }
         let realm = self.world.borrow().realm_id();
         match source {
-            crate::js::ScriptElementSource::Inline { source: text, .. } => {
+            crate::js::ScriptElementSource::Inline { source: text, line } => {
                 let violations = self.inline_script_violations(&text, element);
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
@@ -604,6 +606,7 @@ impl Document {
                         name,
                         source: text,
                         base_url,
+                        line,
                     },
                     true,
                 );

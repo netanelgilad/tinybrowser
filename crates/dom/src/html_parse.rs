@@ -21,6 +21,8 @@ pub struct DocumentHandle {
     elem_name: RefCell<Option<QualName>>,
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     inserted: Rc<RefCell<Vec<NodeId>>>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    current_line: Cell<u64>,
 }
 
 impl DocumentHandle {
@@ -30,6 +32,7 @@ impl DocumentHandle {
             id,
             elem_name: RefCell::new(None),
             inserted: Rc::new(RefCell::new(Vec::new())),
+            current_line: Cell::new(1),
         }
     }
 }
@@ -57,6 +60,28 @@ impl DocMutator for DocumentHandle {
     // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes
     fn on_node_inserted(&self, node: NodeId) {
         self.inserted.borrow_mut().push(node);
+        let script = self.with_mutator(|mutator| {
+            mutator
+                .doc
+                .get_node(node)
+                .and_then(|node| node.data.downcast_element())
+                .is_some_and(|element| element.name.local.as_str().eq_ignore_ascii_case("script"))
+        });
+        if !script {
+            return;
+        }
+        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+        let line = u32::try_from(self.current_line.get()).unwrap_or(u32::MAX);
+        let mut store = self.store.borrow_mut();
+        let parsed = store
+            .get_mut(self.id)
+            .expect("streaming parser outlived its document");
+        parsed.script_lines.insert(node, line);
+    }
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    fn set_current_line(&self, line_number: u64) {
+        self.current_line.set(line_number);
     }
 }
 

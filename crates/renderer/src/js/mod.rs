@@ -216,7 +216,9 @@ impl std::error::Error for JsError {}
 pub(crate) enum ModuleEvalError {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
     Link,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
     Runtime,
+    Pending,
 }
 
 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
@@ -598,6 +600,11 @@ fn dynamic_import<'js>(
         });
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+pub(super) fn perform_microtask_checkpoint(ctx: &Ctx<'_>) {
+    JsRealm::perform_microtask_checkpoint(ctx);
+}
+
 pub(crate) struct JsRealm {
     runtime: Runtime,
     context: Context,
@@ -849,10 +856,22 @@ impl JsRealm {
             })
         })
         .map_err(|_| ModuleEvalError::Runtime)?;
-        outcome.map_err(|failure| match failure {
-            modules::ModuleEvalFailure::Link => ModuleEvalError::Link,
-            modules::ModuleEvalFailure::Runtime => ModuleEvalError::Runtime,
-        })
+        match std::mem::replace(&mut outcome, Ok(())) {
+            Ok(()) => Ok(()),
+            Err(modules::ModuleEvalFailure::Link) => Err(ModuleEvalError::Link),
+            Err(modules::ModuleEvalFailure::Pending) => Err(ModuleEvalError::Pending),
+            Err(modules::ModuleEvalFailure::Runtime(exception)) => {
+                self.context.with(|ctx| {
+                    if let Ok(caught) = exception.restore(&ctx) {
+                        // https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+                        let (base_line, filename) =
+                            modules::module_error_location(&self.world.borrow(), name);
+                        bindings::report_exception_value(&ctx, caught, base_line, &filename);
+                    }
+                });
+                Err(ModuleEvalError::Runtime)
+            }
+        }
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
@@ -1737,6 +1756,14 @@ impl JsRealm {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+    pub(super) fn perform_microtask_checkpoint(ctx: &Ctx<'_>) {
+        while ctx.execute_pending_job() {}
+        if let Ok(world) = bindings::world(ctx) {
+            bindings::notify_rejected_promises(ctx, &world);
+        }
+    }
+
     fn capture_event_ctors(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) {
         for name in [
             "AnimationEvent",
@@ -2244,7 +2271,7 @@ impl JsRealm {
                             &referrer_policy,
                         ),
                     };
-                    let eval_name = format!("{base}#timer-script");
+                    let eval_name = base.clone();
                     let previous = {
                         let world = eval_world.borrow();
                         let mut doc = world.doc_mut();
@@ -2323,7 +2350,12 @@ impl JsRealm {
                 let world = script_options.borrow();
                 let doc = world.doc();
                 let script = doc.state.module_fetch_root.or(doc.state.current_script);
-                let options = world.script_fetch_options(script, "");
+                let name = doc
+                    .state
+                    .current_script_url
+                    .as_ref()
+                    .map_or("", Url::as_str);
+                let options = world.script_fetch_options(script, name);
                 let base = doc
                     .state
                     .current_script_url
@@ -3170,7 +3202,7 @@ pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<S
         Some(src) if !src.trim().is_empty() => ScriptElementSource::Src(src.to_owned()),
         _ => ScriptElementSource::Inline {
             source: crate::dom::text::child_text_content(base, id.node),
-            line: 0,
+            line: parsed.script_lines.get(&id.node).copied().unwrap_or(0),
         },
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element

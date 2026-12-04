@@ -68,6 +68,7 @@ fn parse_with_config(
         ready_state,
         url: None,
         character_set: "UTF-8",
+        script_lines: std::collections::HashMap::new(),
     };
     // https://html.spec.whatwg.org/multipage/input.html#the-input-element
     crate::dom::forms::initialize_controls(&mut parsed);
@@ -105,6 +106,7 @@ fn parser_error_document(
         ready_state,
         url: None,
         character_set: "UTF-8",
+        script_lines: std::collections::HashMap::new(),
     }
 }
 

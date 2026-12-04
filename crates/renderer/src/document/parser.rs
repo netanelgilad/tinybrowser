@@ -316,6 +316,27 @@ fn take_pending_inline_script(
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
+fn inline_module_blocked(world: &Rc<RefCell<World>>, node: NodeId, source: &str) -> bool {
+    let world_ref = world.borrow();
+    let doc = world_ref.doc();
+    let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
+    let (nonce, nonceable) = world_ref.document(node).map_or_else(
+        || (String::new(), false),
+        |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
+    );
+    crate::csp::blocks(&doc.policy.csp.check_inline(
+        &doc.document_url,
+        &crate::csp::InlineScript {
+            source,
+            nonce: &nonce,
+            nonceable,
+            parser_inserted: true,
+            kind: crate::csp::InlineKind::Script,
+        },
+    ))
+}
+
 // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
 fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_id::NodeId) -> bool {
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#the-document-object — inert documents never run scripts.
@@ -352,46 +373,14 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#parse-an-import-map-string
         Some(Script::ImportMap(ScriptElementSource::Inline { source, .. })) => {
-            let (violations, base) = {
-                let world_ref = world.borrow();
-                let doc = world_ref.doc();
-                let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
-                let (nonce, nonceable) = world_ref.document(node).map_or_else(
-                    || (String::new(), false),
-                    |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
-                );
-                let mut violations = doc.policy.csp.check_inline(
-                    &doc.document_url,
-                    &crate::csp::InlineScript {
-                        source: &source,
-                        nonce: &nonce,
-                        nonceable,
-                        parser_inserted: true,
-                        kind: crate::csp::InlineKind::Script,
-                    },
-                );
-                for violation in &mut violations {
-                    violation.element = Some(node.to_raw());
-                }
-                let base = doc
-                    .base_url
-                    .clone()
-                    .unwrap_or_else(|| doc.document_url.clone());
-                (violations, base)
-            };
-            if !violations.is_empty() {
-                world
-                    .borrow_mut()
-                    .queue_csp_violations(Some(node), violations.clone());
-            }
-            if !crate::csp::blocks(&violations)
-                && let Ok(map) = crate::js::modules::ImportMap::parse(&source, &base)
-            {
-                world.borrow().doc_mut().import_map.merge(map);
-            }
+            prepare_import_map(world, node, &source);
             true
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        Some(Script::Module(ScriptElementSource::Inline { source, line })) => {
+            prepare_inline_module(world, node, &source, line);
+            true
+        }
         Some(Script::Module(_) | Script::ImportMap(_)) => {
             world
                 .borrow()
@@ -403,6 +392,72 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
         }
         None => true,
     }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#parse-an-import-map-string
+fn prepare_import_map(world: &Rc<RefCell<World>>, node: NodeId, source: &str) {
+    let (violations, base) = {
+        let world_ref = world.borrow();
+        let doc = world_ref.doc();
+        let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
+        let (nonce, nonceable) = world_ref.document(node).map_or_else(
+            || (String::new(), false),
+            |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
+        );
+        let mut violations = doc.policy.csp.check_inline(
+            &doc.document_url,
+            &crate::csp::InlineScript {
+                source,
+                nonce: &nonce,
+                nonceable,
+                parser_inserted: true,
+                kind: crate::csp::InlineKind::Script,
+            },
+        );
+        for violation in &mut violations {
+            violation.element = Some(node.to_raw());
+        }
+        let base = doc
+            .base_url
+            .clone()
+            .unwrap_or_else(|| doc.document_url.clone());
+        (violations, base)
+    };
+    if !violations.is_empty() {
+        world
+            .borrow_mut()
+            .queue_csp_violations(Some(node), violations.clone());
+    }
+    if !crate::csp::blocks(&violations)
+        && let Ok(map) = crate::js::modules::ImportMap::parse(source, &base)
+    {
+        world.borrow().doc_mut().import_map.merge(map);
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
+fn prepare_inline_module(world: &Rc<RefCell<World>>, node: NodeId, source: &str, line: u32) {
+    if !inline_module_blocked(world, node, source)
+        && let Some((name, base_url)) = {
+            let world_ref = world.borrow();
+            let doc = world_ref.doc();
+            let name =
+                url::Url::parse(&format!("{}#inline-module-{node:?}", doc.document_url)).ok();
+            let base_url = doc
+                .base_url
+                .clone()
+                .unwrap_or_else(|| doc.document_url.clone());
+            name.map(|name| (name, base_url))
+        }
+    {
+        crate::js::modules::prefetch_inline_module(world, node, &name, source, &base_url, line);
+    }
+    world
+        .borrow()
+        .doc_mut()
+        .state
+        .deferred_parser_scripts
+        .push(node);
 }
 
 // https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes

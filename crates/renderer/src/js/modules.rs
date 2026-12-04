@@ -12,7 +12,7 @@ type SpecifierMap = Vec<(String, Option<Url>)>;
 type ScopesMap = Vec<(String, SpecifierMap)>;
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DynamicImportError {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     Fetch,
@@ -37,6 +37,10 @@ pub(crate) struct FetchedModule {
     pub(crate) credentials: net::cors::CredentialsMode,
     // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
     pub(crate) nonce: String,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-base-url
+    pub(crate) base_line: u32,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-base-url
+    pub(crate) inline: bool,
     // https://tc39.es/ecma262/#sec-source-text-module-record
     pub(crate) requests: Option<Vec<Url>>,
 }
@@ -529,7 +533,11 @@ fn declare_module<'js>(
         doc.state.current_script_url = Some(base_url.clone());
         previous
     });
-    let module = Module::declare(ctx.clone(), name, source);
+    // https://infra.spec.whatwg.org/#utf-8-decode
+    let bytes: Vec<u8> = source.into();
+    let decoded = String::from_utf8_lossy(&bytes);
+    let source = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let module = Module::declare(ctx.clone(), name, source.as_bytes().to_vec());
     if let (Some(world), Some(previous)) = (world, previous) {
         let world = world.borrow();
         let mut doc = world.doc_mut();
@@ -538,6 +546,23 @@ fn declare_module<'js>(
     }
     let module = module?;
     module.meta()?.set("url", base_url.as_str())?;
+    let resolve_base = base_url.clone();
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostgetimportmetaproperties
+    let resolve = rquickjs::Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, specifier: String| -> rquickjs::Result<String> {
+            let world = super::bindings::world(&ctx)?;
+            resolve_module_specifier(&world.borrow(), &resolve_base, &specifier)
+                .map(|url| url.to_string())
+                .map_err(|()| {
+                    rquickjs::Exception::throw_type(
+                        &ctx,
+                        &format!("Failed to resolve module specifier \"{specifier}\""),
+                    )
+                })
+        },
+    )?;
+    module.meta()?.set("resolve", resolve)?;
     Ok(module)
 }
 
@@ -621,23 +646,93 @@ pub(super) fn declare_cached<'js>(
     Ok((module, requests))
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
+pub(crate) fn prefetch_inline_module(
+    world: &std::rc::Rc<std::cell::RefCell<super::World>>,
+    element: crate::dom::tree::NodeId,
+    name: &Url,
+    source: &str,
+    base_url: &Url,
+    line: u32,
+) {
+    if world.borrow().doc().state.module_map.get(name).is_some() {
+        return;
+    }
+    let previous_root = {
+        let world = world.borrow();
+        let mut doc = world.doc_mut();
+        let previous = doc.state.module_fetch_root;
+        doc.state.module_fetch_root = Some(element);
+        previous
+    };
+    let inputs = module_fetch_inputs(&world.borrow(), name.as_str());
+    world.borrow().doc_mut().state.module_fetch_root = previous_root;
+    {
+        let world = world.borrow();
+        let mut doc = world.doc_mut();
+        doc.state.module_map.insert(
+            name.clone(),
+            FetchedModule {
+                source: source.as_bytes().to_vec(),
+                base_url: base_url.clone(),
+                referrer_policy: inputs.referrer_policy,
+                credentials: inputs.credentials,
+                nonce: inputs.nonce,
+                base_line: line,
+                inline: true,
+                requests: None,
+            },
+        );
+    }
+    let Some(context) = world.borrow().realm_context.clone() else {
+        return;
+    };
+    let _ = context.with(|ctx| -> Result<()> {
+        if declare_cached(&ctx, name.as_str()).is_err() {
+            let _ = ctx.catch();
+        }
+        Ok(())
+    });
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
 pub(super) enum ModuleEvalFailure {
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
     Link,
-    Runtime,
+    Runtime(rquickjs::Persistent<rquickjs::Value<'static>>),
+    Pending,
 }
 
 pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> std::result::Result<(), ModuleEvalFailure> {
     let (module, _) = declare_cached(ctx, name).map_err(|_| ModuleEvalFailure::Link)?;
     let (_, promise) = module.eval().map_err(|_| ModuleEvalFailure::Link)?;
-    if promise.finish::<()>().is_ok() {
-        return Ok(());
+    match promise.finish::<()>() {
+        Ok(()) => Ok(()),
+        // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+        Err(Error::WouldBlock) => Err(ModuleEvalFailure::Pending),
+        Err(_) => {
+            let caught = ctx.catch();
+            Err(ModuleEvalFailure::Runtime(rquickjs::Persistent::save(
+                ctx, caught,
+            )))
+        }
     }
-    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    let caught = ctx.catch();
-    super::bindings::report_exception_value(ctx, caught, 0, name);
-    Err(ModuleEvalFailure::Runtime)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#report-an-exception
+pub(super) fn module_error_location(world: &super::World, name: &str) -> (u32, String) {
+    let doc = world.doc();
+    let Ok(url) = Url::parse(name) else {
+        return (0, name.to_owned());
+    };
+    let Some(module) = doc.state.module_map.get(&url) else {
+        return (0, name.to_owned());
+    };
+    if module.inline {
+        (module.base_line, doc.document_url.to_string())
+    } else {
+        (0, module.base_url.to_string())
+    }
 }
 
 #[derive(Clone)]

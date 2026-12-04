@@ -2341,15 +2341,25 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
         crate::js::report_script_error(ctx, &error, base_line, &document_url);
     }
-    {
+    clean_up_after_classic_script(ctx, previous)
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-script
+fn clean_up_after_classic_script(ctx: &Ctx<'_>, previous: Option<NodeId>) -> Result<()> {
+    let checkpoint = {
         let world = world(ctx)?;
         let world_ref = world.borrow();
         let mut doc = world_ref.doc_mut();
         doc.state.script_nesting_level = doc.state.script_nesting_level.saturating_sub(1);
-        // https://html.spec.whatwg.org/multipage/webappapis.html#clean-up-after-running-a-script
         doc.state.throw_on_dynamic_markup_insertion = 0;
-        doc.state.current_script = previous;
+        doc.state.script_nesting_level == 0
+    };
+    // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
+    if checkpoint {
+        crate::js::perform_microtask_checkpoint(ctx);
     }
+    let world = world(ctx)?;
+    world.borrow().doc_mut().state.current_script = previous;
     Ok(())
 }
 

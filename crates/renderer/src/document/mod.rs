@@ -552,7 +552,10 @@ pub(crate) struct Document {
     connected_images: HashSet<crate::dom::tree::NodeId>,
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     linked_sheets: HashMap<crate::dom::tree::NodeId, String>,
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
+    modulepreload_links: HashMap<crate::dom::tree::NodeId, String>,
     stylesheet_generation: u64,
+    modulepreload_generation: u64,
     // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#process-the-iframe-attributes
     initial_blank: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
@@ -562,6 +565,8 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    dom_content_loaded_fired: bool,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     pending_document_end: bool,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
@@ -590,8 +595,17 @@ pub(crate) struct Document {
     response: ResponseStage,
     csp: CspState,
     deferred_modules: Vec<DeferredModule>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    pending_module_evals: Vec<PendingModuleEval>,
     module_fetches: ModuleFetches,
     stop: Arc<crate::js::Stop>,
+}
+
+struct PendingModuleEval {
+    element: crate::dom::tree::NodeId,
+    name: Url,
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+    load_fired: bool,
 }
 
 enum DeferredModule {
@@ -798,13 +812,16 @@ impl Document {
             image_load_delays: HashMap::new(),
             connected_images: HashSet::new(),
             linked_sheets: HashMap::new(),
+            modulepreload_links: HashMap::new(),
             stylesheet_generation: 0,
+            modulepreload_generation: 0,
             initial_blank: true,
             pending_frame_loads: HashMap::new(),
             frame_traversals: Vec::new(),
             history_updates: Vec::new(),
             new_frames,
             load_fired: false,
+            dom_content_loaded_fired: false,
             pending_document_end: false,
             loading_stopped: false,
             refresh: RefreshState::default(),
@@ -828,6 +845,7 @@ impl Document {
             response: ResponseStage::default(),
             csp: CspState::default(),
             deferred_modules: Vec::new(),
+            pending_module_evals: Vec::new(),
             module_fetches: ModuleFetches::default(),
             stop: Arc::clone(&runtime.stop),
         }
@@ -2235,6 +2253,7 @@ impl Document {
             self.world.borrow().doc_mut().parser_active = false;
         }
         self.deferred_modules.clear();
+        self.pending_module_evals.clear();
         self.module_fetches = ModuleFetches::default();
         self.running_scripts = 0;
         self.stream_guard = None;
@@ -2393,6 +2412,7 @@ impl Document {
             return;
         }
         self.load_fired = false;
+        self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
         self.load_delay = LoadDelay::default();
@@ -2451,6 +2471,7 @@ impl Document {
             shared.detach_child_frames(self.frame);
         }
         self.load_fired = false;
+        self.dom_content_loaded_fired = false;
         self.pending_document_end = false;
         self.loading_stopped = false;
         if let Some(id) = self.refresh.reset() {
@@ -2469,6 +2490,8 @@ impl Document {
         self.csp.clear_pending_events();
         self.image_load_delays.clear();
         self.connected_images.clear();
+        self.modulepreload_links.clear();
+        self.modulepreload_generation = 0;
         if let Some(mut parsed) = self.world.borrow().main_document_mut() {
             parsed.document.invalidate_tree_tracking();
         }
@@ -2499,6 +2522,7 @@ impl Document {
         }
         self.world.borrow().clear_outbox();
         self.deferred_modules.clear();
+        self.pending_module_evals.clear();
         self.module_fetches = ModuleFetches::default();
         self.running_scripts = 0;
     }
@@ -3830,6 +3854,75 @@ impl Document {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
+    pub(super) fn note_modulepreloads(&mut self) {
+        let (generation, arrivals) = {
+            let world = self.world.borrow();
+            let Some(parsed) = world.main_document() else {
+                return;
+            };
+            let base = &parsed.document.base;
+            let generation = parsed.document.tree_generation();
+            if generation == self.modulepreload_generation {
+                return;
+            }
+            let document = parsed.id;
+            let root = base.root_node().id;
+            let mut stack = vec![root];
+            let mut arrivals = Vec::new();
+            while let Some(id) = stack.pop() {
+                let Some(node) = base.get_node(id) else {
+                    continue;
+                };
+                stack.extend(node.children.iter().rev().copied());
+                if !crate::dom::tree::is_html_element(base, id, "link")
+                    || !crate::dom::tree::is_connected(base, id)
+                {
+                    continue;
+                }
+                let rel = crate::dom::tree::attr(base, id, "rel").unwrap_or("");
+                if !rel
+                    .split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("modulepreload"))
+                {
+                    continue;
+                }
+                let Some(url) = crate::dom::tree::attr(base, id, "href")
+                    .and_then(|href| base.resolve_url(href))
+                else {
+                    continue;
+                };
+                arrivals.push((
+                    crate::dom::tree::NodeId { document, node: id },
+                    url.to_string(),
+                ));
+            }
+            (generation, arrivals)
+        };
+        self.modulepreload_generation = generation;
+        for (element, href) in arrivals {
+            if self.modulepreload_links.get(&element) == Some(&href) {
+                continue;
+            }
+            let Ok(url) = Url::parse(&href) else {
+                continue;
+            };
+            self.modulepreload_links.insert(element, href);
+            let realm = self.world.borrow().realm_id();
+            let inputs = self.with_module_root(Some(element), |this| {
+                crate::js::modules::module_fetch_inputs(&this.world.borrow(), url.as_str())
+            });
+            self.start_module_job(
+                realm,
+                inputs,
+                crate::document::modules::ModuleContinuation::Preload { element },
+                Some(element),
+                crate::document::modules::ModuleRoot::External(url),
+                false,
+            );
+        }
+    }
+
     // https://html.spec.whatwg.org/multipage/semantics.html#the-link-element
     // https://html.spec.whatwg.org/multipage/links.html#link-type-stylesheet
     fn note_linked_stylesheets(&mut self) {
@@ -3898,28 +3991,32 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end
     fn fire_document_end(&mut self) {
-        if self.world.borrow().main_ready_state() != ReadyState::Loading {
+        let ready_state = self.world.borrow().main_ready_state();
+        if ready_state == ReadyState::Complete || self.dom_content_loaded_fired {
             return;
         }
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
         if self.has_waiting_deferred_modules() {
             return;
         }
-        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-        self.run_parser_deferred_scripts();
-        if self.has_waiting_deferred_modules() {
-            return;
+        if ready_state == ReadyState::Loading {
+            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+            self.run_parser_deferred_scripts();
+            if self.has_waiting_deferred_modules() {
+                return;
+            }
+            self.world
+                .borrow_mut()
+                .set_main_ready_state(ReadyState::Interactive);
+            self.fire_js(crate::js::JsRealm::fire_ready_state_change);
+            // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — a write during the "interactive" event opened a new document.
+            if self.world.borrow().main_ready_state() != ReadyState::Interactive {
+                return;
+            }
+            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+            self.run_deferred_modules();
         }
-        self.world
-            .borrow_mut()
-            .set_main_ready_state(ReadyState::Interactive);
-        self.fire_js(crate::js::JsRealm::fire_ready_state_change);
-        // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#dom-document-write — a write during the "interactive" event opened a new document.
-        if self.world.borrow().main_ready_state() != ReadyState::Interactive {
-            return;
-        }
-        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-        self.run_deferred_modules();
+        self.dom_content_loaded_fired = true;
         self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
             return;
@@ -4012,7 +4109,7 @@ impl Document {
         }
         let realm = self.world.borrow().realm_id();
         match source {
-            crate::js::ScriptElementSource::Inline { source: text, .. } => {
+            crate::js::ScriptElementSource::Inline { source: text, line } => {
                 let violations = self.inline_script_violations(text, element);
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
@@ -4047,6 +4144,7 @@ impl Document {
                         name,
                         source: text.clone(),
                         base_url,
+                        line: *line,
                     },
                     true,
                 );
@@ -4102,36 +4200,83 @@ impl Document {
                 }
                 DeferredModule::Ready { element, name } => {
                     if self.element_in_document(element) {
-                        let external = self.module_script_from_external_file(element);
-                        match self.eval_module_script(element, &name) {
-                            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-                            Err(crate::js::ModuleEvalError::Link) => {
-                                self.record_event(RendererEvent::ScriptFailed);
-                                self.tasks.push(
-                                    crate::task_queue::TaskSource::DomManipulation,
-                                    crate::document::Task::NodeError(element),
-                                );
-                            }
-                            Err(crate::js::ModuleEvalError::Runtime) => {
-                                self.record_event(RendererEvent::ScriptFailed);
-                                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                                if external {
-                                    self.fire_js(|js| js.fire_node_load(element));
-                                }
-                            }
-                            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
-                            Ok(()) => {
-                                if external {
-                                    self.fire_js(|js| js.fire_node_load(element));
-                                }
-                            }
-                        }
-                        self.adopt_js_work();
+                        self.eval_deferred_module(element, &name);
                     }
                 }
             }
         }
         self.deferred_modules = waiting;
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    fn eval_deferred_module(&mut self, element: crate::dom::tree::NodeId, name: &Url) {
+        let external = self.module_script_from_external_file(element);
+        match self.eval_module_script(element, name) {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+            Err(crate::js::ModuleEvalError::Link) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                self.tasks.push(
+                    crate::task_queue::TaskSource::DomManipulation,
+                    crate::document::Task::NodeError(element),
+                );
+            }
+            Err(crate::js::ModuleEvalError::Runtime) => {
+                self.record_event(RendererEvent::ScriptFailed);
+                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                if external {
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
+            }
+            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+            Ok(()) => {
+                if external {
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
+            }
+            Err(crate::js::ModuleEvalError::Pending) => {
+                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                if external {
+                    self.fire_js(|js| js.fire_node_load(element));
+                }
+                self.pending_module_evals.push(PendingModuleEval {
+                    element,
+                    name: name.clone(),
+                    load_fired: external,
+                });
+            }
+        }
+        self.adopt_js_work();
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    pub(super) fn retry_pending_module_evals(&mut self) {
+        if self.pending_module_evals.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_module_evals);
+        for eval in pending {
+            match self.eval_module_script(eval.element, &eval.name) {
+                Err(crate::js::ModuleEvalError::Link) => {
+                    self.record_event(RendererEvent::ScriptFailed);
+                    if !eval.load_fired {
+                        self.tasks.push(
+                            crate::task_queue::TaskSource::DomManipulation,
+                            crate::document::Task::NodeError(eval.element),
+                        );
+                    }
+                }
+                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block — the load event already fired when evaluation started.
+                Err(crate::js::ModuleEvalError::Runtime) => {
+                    self.record_event(RendererEvent::ScriptFailed);
+                }
+                Ok(()) => {}
+                Err(crate::js::ModuleEvalError::Pending) => {
+                    self.pending_module_evals.push(eval);
+                }
+            }
+        }
+        self.adopt_js_work();
+        self.maybe_finish_document_end();
     }
 
     // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh
@@ -4211,6 +4356,16 @@ impl Document {
             return false;
         }
         if self.loading_stopped {
+            return false;
+        }
+        // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+        if !self.dom_content_loaded_fired
+            && self
+                .world
+                .borrow()
+                .with_main_document(|parsed| !parsed.xml_document)
+                .unwrap_or(false)
+        {
             return false;
         }
         if !resolve_layout

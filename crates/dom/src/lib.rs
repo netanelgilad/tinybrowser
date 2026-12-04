@@ -48,6 +48,8 @@ pub struct Parsed {
     pub url: Option<String>,
     // https://encoding.spec.whatwg.org/#dom-document-characterset
     pub character_set: &'static str,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-input-stream
+    pub script_lines: std::collections::HashMap<blitz_traits::node_id::NodeId, u32>,
 }
 
 impl Parsed {
@@ -68,6 +70,7 @@ impl Parsed {
             ready_state: ReadyState::Complete,
             url: None,
             character_set: "UTF-8",
+            script_lines: std::collections::HashMap::new(),
         }
     }
 
@@ -83,6 +86,7 @@ impl Parsed {
             ready_state: ReadyState::Loading,
             url: None,
             character_set: "UTF-8",
+            script_lines: std::collections::HashMap::new(),
         }
     }
 }
@@ -103,6 +107,7 @@ pub fn parse_html(input: &str, mut config: blitz_dom::DocumentConfig) -> Parsed 
         ready_state: ReadyState::Loading,
         url: None,
         character_set: "UTF-8",
+        script_lines: std::collections::HashMap::new(),
     };
     crate::dom::forms::initialize_controls(&mut parsed);
     parsed

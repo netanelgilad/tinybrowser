@@ -53,6 +53,9 @@ pub(super) enum ModuleContinuation {
     DynamicScript {
         element: NodeId,
     },
+    Preload {
+        element: NodeId,
+    },
     Import {
         realm: RealmId,
         token: rquickjs::Persistent<rquickjs::Value<'static>>,
@@ -67,6 +70,7 @@ pub(super) enum ModuleRoot {
         name: Url,
         source: String,
         base_url: Url,
+        line: u32,
     },
 }
 
@@ -98,11 +102,15 @@ impl Document {
             ModuleRoot::External(url) => url.clone(),
             ModuleRoot::Inline { name, .. } => name.clone(),
         };
-        let delays_load = !matches!(continuation, ModuleContinuation::Import { .. });
+        let delays_load = !matches!(
+            continuation,
+            ModuleContinuation::Import { .. } | ModuleContinuation::Preload { .. }
+        );
         if let ModuleRoot::Inline {
             name,
             source,
             base_url,
+            line,
         } = root
         {
             let referrer_policy = inputs.referrer_policy;
@@ -110,6 +118,11 @@ impl Document {
             let nonce = inputs.nonce.clone();
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
+            let requests = doc
+                .state
+                .module_map
+                .get(&name)
+                .and_then(|module| module.requests.clone());
             doc.state.module_map.insert(
                 name,
                 FetchedModule {
@@ -118,7 +131,9 @@ impl Document {
                     referrer_policy,
                     credentials,
                     nonce,
-                    requests: None,
+                    base_line: line,
+                    inline: true,
+                    requests,
                 },
             );
         }
@@ -411,6 +426,8 @@ impl Document {
                 referrer_policy,
                 credentials,
                 nonce,
+                base_line: 0,
+                inline: false,
                 requests: None,
             },
         );
@@ -498,6 +515,8 @@ impl Document {
                     referrer_policy,
                     credentials,
                     nonce,
+                    base_line: 0,
+                    inline: false,
                     requests: None,
                 },
             );
@@ -550,6 +569,8 @@ impl Document {
             !jobs.is_empty()
         });
         self.finish_module_job(job, error);
+        // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+        self.retry_pending_module_evals();
         self.maybe_finish_document_end();
     }
 
@@ -591,8 +612,33 @@ impl Document {
                                 .push(TaskSource::DomManipulation, Task::NodeLoad(element));
                         }
                     }
+                    Err(crate::js::ModuleEvalError::Pending) => {
+                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                        if external {
+                            self.tasks
+                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                        }
+                        self.pending_module_evals.push(super::PendingModuleEval {
+                            element,
+                            name: job.name.clone(),
+                            load_fired: external,
+                        });
+                    }
                 }
                 self.adopt_js_work();
+            }
+            // https://html.spec.whatwg.org/multipage/links.html#link-type-modulepreload
+            ModuleContinuation::Preload { element } => {
+                if !self.element_in_document(element) {
+                    return;
+                }
+                if error.is_some_and(|error| error == DynamicImportError::Fetch) {
+                    self.tasks
+                        .push(TaskSource::DomManipulation, Task::NodeError(element));
+                } else {
+                    self.tasks
+                        .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                }
             }
             ModuleContinuation::Import {
                 realm,
@@ -630,7 +676,7 @@ impl Document {
             .any(|module| matches!(module, super::DeferredModule::Waiting { .. }))
     }
 
-    fn maybe_finish_document_end(&mut self) {
+    pub(super) fn maybe_finish_document_end(&mut self) {
         if self.pending_document_end
             || self.world.borrow().doc().parser_active
             || self.running_scripts > 0
@@ -638,7 +684,10 @@ impl Document {
         {
             return;
         }
-        if self.world.borrow().main_ready_state() != crate::ReadyState::Loading {
+        let ready_state = self.world.borrow().main_ready_state();
+        if ready_state == crate::ReadyState::Complete
+            || (ready_state == crate::ReadyState::Interactive && self.dom_content_loaded_fired)
+        {
             return;
         }
         // https://html.spec.whatwg.org/multipage/parsing.html#the-end
