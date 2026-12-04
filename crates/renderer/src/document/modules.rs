@@ -208,6 +208,10 @@ impl Document {
             if job.visited.contains(&request.url) {
                 continue;
             }
+            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+            if job.waiting.contains(&request.url) {
+                continue;
+            }
             let entry = {
                 let world = self.world.borrow();
                 let doc = world.doc();
@@ -298,6 +302,14 @@ impl Document {
             };
             (job.element, job.inputs.clone(), job.delays_load)
         };
+        // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+        if let Some(waiters) = self.module_fetches.flights.get_mut(url) {
+            waiters.push(id);
+            if let Some(job) = self.module_fetches.jobs.get_mut(&id) {
+                job.waiting.insert(url.clone());
+            }
+            return Ok(());
+        }
         if !(root && root_checked) {
             let target = element.or_else(|| self.document_node());
             let violations = {
