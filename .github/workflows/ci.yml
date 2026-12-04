@@ -202,8 +202,17 @@ jobs:
           # One series per job. The generated restore prefix ignores
           # cache-key-suffix, and the newest matching entry wins, so a shared
           # prefix would restore another job's target tree.
-          cache-generation: check
+          cache-generation: check-objects
+          github-cache-mode: objects
           save-on-workflow-dispatch: true
+      - name: Route cargo through mbx
+        # The objects payload carries mbx's compiler results, including the
+        # in-tree core/std this workspace builds with build-std. Only a cargo
+        # that resolves to mbx can restore them.
+        run: |
+          mkdir -p "$RUNNER_TEMP/mbx-bin"
+          ln -s "$(command -v mbx)" "$RUNNER_TEMP/mbx-bin/cargo"
+          echo "$RUNNER_TEMP/mbx-bin" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
