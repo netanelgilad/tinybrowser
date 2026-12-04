@@ -604,6 +604,23 @@ enum DeferredModule {
     Failed,
 }
 
+impl DeferredModule {
+    fn element(&self) -> Option<crate::dom::tree::NodeId> {
+        match self {
+            Self::Ready { element, .. } | Self::Fetching { element } | Self::Blocked(element) => {
+                Some(*element)
+            }
+            Self::Failed => None,
+        }
+    }
+}
+
+enum ParserModuleStep {
+    Pending,
+    Done,
+    NotModule,
+}
+
 impl Drop for Document {
     fn drop(&mut self) {
         self.release();
@@ -4274,19 +4291,90 @@ impl Document {
                     self.fire_js(|js| js.fire_node_error(element));
                 }
             } else {
-                self.world
-                    .borrow_mut()
-                    .doc_mut()
-                    .state
-                    .deferred_parser_scripts
-                    .remove(0);
-                self.queue_dynamic_script(
-                    element,
-                    crate::js::world::ScriptRunMode::WhenReady,
-                    None,
-                );
+                match self.run_parser_module_script(element) {
+                    ParserModuleStep::Pending => return false,
+                    ParserModuleStep::Done => {}
+                    ParserModuleStep::NotModule => {
+                        self.world
+                            .borrow_mut()
+                            .doc_mut()
+                            .state
+                            .deferred_parser_scripts
+                            .remove(0);
+                        self.queue_dynamic_script(
+                            element,
+                            crate::js::world::ScriptRunMode::WhenReady,
+                            None,
+                        );
+                    }
+                }
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script — a deferred module fetch is part of the document end steps; hold them until it settles.
+    fn run_parser_module_script(&mut self, element: crate::dom::tree::NodeId) -> ParserModuleStep {
+        let Some(crate::js::Script::Module(crate::js::ScriptElementSource::Src(src))) =
+            crate::js::script_at(&self.world.borrow(), element)
+        else {
+            return ParserModuleStep::NotModule;
+        };
+        if !self
+            .world
+            .borrow()
+            .doc()
+            .state
+            .module_script_results
+            .contains_key(&element)
+        {
+            let base = self.fallback_base_url();
+            let started = self.start_module_script(element, &src, &base, true);
+            if let Some(mut parsed) = self.world.borrow().document_mut(element) {
+                parsed.document.mark_script_started(element.node);
+            }
+            if !started {
+                self.world
+                    .borrow()
+                    .doc_mut()
+                    .state
+                    .module_script_results
+                    .insert(element, crate::js::world::ClassicScriptResult::Failed);
+            }
+        }
+        let state = {
+            let world = self.world.borrow();
+            match world.doc().state.module_script_results.get(&element) {
+                Some(crate::js::world::ClassicScriptResult::Ready { source, filename }) => {
+                    Some(Some((source.clone(), filename.clone())))
+                }
+                Some(crate::js::world::ClassicScriptResult::Failed) => Some(None),
+                Some(crate::js::world::ClassicScriptResult::Pending) | None => None,
+            }
+        };
+        let Some(state) = state else {
+            return ParserModuleStep::Pending;
+        };
+        self.deferred_modules
+            .retain(|module| module.element() != Some(element));
+        self.world
+            .borrow_mut()
+            .doc_mut()
+            .state
+            .deferred_parser_scripts
+            .remove(0);
+        self.world
+            .borrow_mut()
+            .doc_mut()
+            .state
+            .module_script_results
+            .remove(&element);
+        if let Some((source, filename)) = state {
+            self.eval_module_source(element, &filename, &source);
+        } else {
+            self.record_event(RendererEvent::ScriptFailed);
+            self.fire_js(|js| js.fire_node_error(element));
+        }
+        ParserModuleStep::Done
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
