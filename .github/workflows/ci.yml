@@ -195,37 +195,25 @@ jobs:
             third_party/wpt
           git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
       - uses: astral-sh/setup-uv@v10.3.3
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - name: mbx cache
+        uses: jdx/mr-boxington-action@v1.8.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          version: "2.0.0"
+          # One series per job. The generated restore prefix ignores
+          # cache-key-suffix, and the newest matching entry wins, so a shared
+          # prefix would restore another job's target tree.
+          cache-generation: check
+          save-on-workflow-dispatch: true
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: tools/playwright/package-lock.json
       - name: Workspace gate
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: tools/check clippy
       - name: Tests
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: cargo test --workspace
       - name: Wasm component
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: cargo check -p tinybrowser-wasm --target wasm32-wasip2
       - name: Android aarch64 cross-check
         # The libc bindings for android aarch64 omit syscalls the kernel still
@@ -233,8 +221,6 @@ jobs:
         # compiles the renderer sandbox for the same target.
         env:
           OPENSSL_NO_VENDOR: "0"
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: |
           set -euo pipefail
           rustup target add aarch64-linux-android
@@ -252,9 +238,6 @@ jobs:
           export ANDROID_NDK_ROOT="$ndk_root"
           cargo check -p browser --features vendored-tls --target aarch64-linux-android
       - name: Playwright internal bridge
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: tools/playwright/run internal-bridge.spec.js
 
   sandbox:
@@ -319,22 +302,13 @@ jobs:
           git submodule update --init --depth 1 --jobs 4 \
             third_party/blitz third_party/rquickjs third_party/html5ever
           git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - name: mbx cache
+        uses: jdx/mr-boxington-action@v1.8.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          version: "2.0.0"
+          cache-generation: playwright
+          save-on-workflow-dispatch: true
       - name: Build tinybrowser
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: cargo build --profile wpt -p tinybrowser
       - uses: actions/setup-node@v4
         with:
@@ -426,22 +400,13 @@ jobs:
           git submodule update --init --depth 1 --jobs 4 \
             third_party/blitz third_party/rquickjs third_party/html5ever
           git -C third_party/rquickjs submodule update --init --depth 1 sys/quickjs
-      - name: Cargo cache
-        uses: actions/cache@v6
+      - name: mbx cache
+        uses: jdx/mr-boxington-action@v1.8.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: "v0.18.0"
+          version: "2.0.0"
+          cache-generation: wpt-build-${{ matrix.name }}
+          save-on-workflow-dispatch: true
       - name: Build
-        env:
-          SCCACHE_GHA_ENABLED: "true"
-          RUSTC_WRAPPER: "sccache"
         run: |
           cargo build --profile wpt --locked -p "${{ matrix.package }}"
           cp "$(./tools/binary-path --profile wpt "${{ matrix.binary }}")" \

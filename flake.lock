@@ -7,15 +7,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1793941295,
-        "narHash": "sha256-JjjwbJ3cJBF3mSTpPk1V6uH9pHZlIsnJjF/V5xMdc2c=",
+        "lastModified": 1796396664,
+        "narHash": "sha256-MaVZDSiOjx7CKoGufHCTRp2OBPh4LwwEGT9jJwvlxN0=",
         "owner": "jdx",
         "repo": "mr-boxington",
-        "rev": "747b1538e30368dccb6fc0cb73d45833943a06b7",
+        "rev": "5fdee4207f457ac3fdc52e279cb72b64630abc64",
         "type": "github"
       },
       "original": {
         "owner": "jdx",
+        "ref": "v2.0.0",
         "repo": "mr-boxington",
         "type": "github"
       }

@@ -6,7 +6,9 @@
     # mbx (mr boxington) shares compiler outputs across checkouts. Its cargo
     # wrapper goes first on PATH below, so plain `cargo` builds through it.
     mbx = {
-      url = "github:jdx/mr-boxington";
+      # Pinned to the release CI runs (jdx/mr-boxington-action `version`), so a
+      # cache format change lands in both places together.
+      url = "github:jdx/mr-boxington/v2.0.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     rust-overlay = {
