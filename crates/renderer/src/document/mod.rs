@@ -25,6 +25,7 @@ use crate::protocol::{
 
 use self::dials::DialLedger;
 use self::load::{LoadDelay, LoadDelayGuard};
+use self::modules::{ModuleContinuation, ModuleFetches, ModuleJobId, ModuleRoot};
 use self::state::{CspState, RefreshState, ResponseStage, UiEventQueue};
 
 mod csp;
@@ -32,11 +33,11 @@ pub(crate) mod dial;
 mod dials;
 pub(crate) mod dom;
 mod drain;
-pub(crate) mod parser;
-mod state;
-
 mod intern;
 mod load;
+mod modules;
+pub(crate) mod parser;
+mod state;
 
 pub(crate) use crate::js::ScriptValue;
 
@@ -173,6 +174,11 @@ pub(crate) enum DialContext {
         id: JsFetchId,
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-createIsolatedWorld
         realm: crate::task_queue::RealmId,
+    },
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+    ModuleScript {
+        job: ModuleJobId,
+        delays_load: bool,
     },
     ClassicScript {
         element: crate::dom::tree::NodeId,
@@ -572,19 +578,25 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#delay-the-load-event
     stream_guard: Option<LoadDelayGuard>,
     parse_walk: Option<ParseWalk>,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    running_scripts: usize,
     executed_scripts: HashSet<crate::dom::tree::NodeId>,
     parser_eof: bool,
     decoder: Option<dial::ResponseDecoder>,
     response: ResponseStage,
     csp: CspState,
     deferred_modules: Vec<DeferredModule>,
+    module_fetches: ModuleFetches,
     stop: Arc<crate::js::Stop>,
 }
 
 enum DeferredModule {
+    Waiting {
+        element: crate::dom::tree::NodeId,
+    },
     Ready {
         element: crate::dom::tree::NodeId,
-        source: crate::js::ScriptElementSource,
+        name: Url,
     },
     Blocked(crate::dom::tree::NodeId),
     Failed,
@@ -804,12 +816,14 @@ impl Document {
             active_parse: None,
             stream_guard: None,
             parse_walk: None,
+            running_scripts: 0,
             executed_scripts: HashSet::new(),
             parser_eof: true,
             decoder: None,
             response: ResponseStage::default(),
             csp: CspState::default(),
             deferred_modules: Vec::new(),
+            module_fetches: ModuleFetches::default(),
             stop: Arc::clone(&runtime.stop),
         }
     }
@@ -2216,6 +2230,8 @@ impl Document {
             self.world.borrow().doc_mut().parser_active = false;
         }
         self.deferred_modules.clear();
+        self.module_fetches = ModuleFetches::default();
+        self.running_scripts = 0;
         self.stream_guard = None;
         self.loading_stopped = true;
         // https://html.spec.whatwg.org/multipage/dom.html#current-document-readiness — Chromium completes the document and skips the load event when loading is stopped.
@@ -2476,6 +2492,8 @@ impl Document {
         }
         self.world.borrow().clear_outbox();
         self.deferred_modules.clear();
+        self.module_fetches = ModuleFetches::default();
+        self.running_scripts = 0;
     }
 
     fn eval_classic(
@@ -3043,6 +3061,13 @@ impl Document {
     // https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-intext
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     fn run_scripts(&mut self) -> bool {
+        self.running_scripts += 1;
+        let blocked = self.run_scripts_inner();
+        self.running_scripts -= 1;
+        blocked
+    }
+
+    fn run_scripts_inner(&mut self) -> bool {
         let mut parse_base = self.fallback_base_url();
         let mut base_seen = false;
         let _turn = self.js.as_ref().map(crate::js::JsRealm::enter_turn);
@@ -3102,8 +3127,7 @@ impl Document {
                 }
                 Some(crate::js::Script::Module(source)) => {
                     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-                    let prepared = self.prepare_deferred_module(id, source);
-                    self.deferred_modules.push(prepared);
+                    self.prepare_deferred_module(id, &source);
                 }
                 Some(crate::js::Script::ImportMap(crate::js::ScriptElementSource::Inline {
                     source,
@@ -3370,6 +3394,9 @@ impl Document {
             DialContext::JsFetch { id, realm } => {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
+            DialContext::ModuleScript { job, .. } => {
+                self.finish_module_fetch(job, &req.url, outcome);
+            }
             DialContext::ClassicScript { element } => {
                 self.record_event(RendererEvent::Fetch {
                     status: outcome.status,
@@ -3576,6 +3603,9 @@ impl Document {
         match fail {
             DialContext::JsFetch { id, realm } => {
                 self.settle_js_fetch(id, realm, None);
+            }
+            DialContext::ModuleScript { job, .. } => {
+                self.fail_module_job(job, crate::js::modules::DynamicImportError::Fetch);
             }
             DialContext::ClassicScript { element } => {
                 let unblocks_parser = self
@@ -3839,6 +3869,15 @@ impl Document {
         if self.world.borrow().main_ready_state() != ReadyState::Loading {
             return;
         }
+        // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+        if self.has_waiting_deferred_modules() {
+            return;
+        }
+        // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+        self.run_parser_deferred_scripts();
+        if self.has_waiting_deferred_modules() {
+            return;
+        }
         self.world
             .borrow_mut()
             .set_main_ready_state(ReadyState::Interactive);
@@ -3848,7 +3887,6 @@ impl Document {
             return;
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-        self.run_parser_deferred_scripts();
         self.run_deferred_modules();
         self.fire_js(crate::js::JsRealm::fire_dom_content_loaded);
         if self.world.borrow().main_ready_state() != ReadyState::Interactive {
@@ -3865,7 +3903,29 @@ impl Document {
         let scripts =
             std::mem::take(&mut self.world.borrow().doc_mut().state.deferred_parser_scripts);
         for element in scripts {
-            self.queue_dynamic_script(element);
+            let started = self
+                .world
+                .borrow()
+                .with_document(element, |parsed| {
+                    parsed.document.script_already_started(element.node)
+                })
+                .unwrap_or(true);
+            if started {
+                continue;
+            }
+            if let Some(mut parsed) = self.world.borrow().document_mut(element) {
+                parsed.document.mark_script_started(element.node);
+            }
+            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+            let script = crate::js::script_at(&self.world.borrow(), element);
+            match script {
+                Some(crate::js::Script::Module(source)) => {
+                    self.prepare_deferred_module(element, &source);
+                }
+                Some(crate::js::Script::Classic(_) | crate::js::Script::ImportMap(_)) | None => {
+                    self.queue_dynamic_script(element);
+                }
+            }
         }
     }
 
@@ -3885,26 +3945,56 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
     fn prepare_deferred_module(
         &mut self,
         element: crate::dom::tree::NodeId,
-        source: crate::js::ScriptElementSource,
-    ) -> DeferredModule {
-        let declared = match &source {
+        source: &crate::js::ScriptElementSource,
+    ) {
+        if !self.ensure_js_ok() {
+            self.deferred_modules.push(DeferredModule::Failed);
+            return;
+        }
+        let realm = self.world.borrow().realm_id();
+        match source {
             crate::js::ScriptElementSource::Inline { source: text, .. } => {
                 let violations = self.inline_script_violations(text, element);
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
                 }
                 if crate::csp::blocks(&violations) {
-                    return DeferredModule::Blocked(element);
+                    self.deferred_modules.push(DeferredModule::Blocked(element));
+                    return;
                 }
-                let name = format!("{}#inline-module-{element:?}", self.url);
-                self.with_module_root(Some(element), |this| {
-                    this.js
-                        .as_ref()
-                        .map_or(Ok(()), |js| js.declare_inline_module(&name, text))
-                })
+                let Ok(name) = Url::parse(&format!("{}#inline-module-{element:?}", self.url))
+                else {
+                    self.deferred_modules.push(DeferredModule::Failed);
+                    return;
+                };
+                let base_url = self
+                    .world
+                    .borrow()
+                    .doc()
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| self.url.clone());
+                self.deferred_modules
+                    .push(DeferredModule::Waiting { element });
+                let inputs = self.with_module_root(Some(element), |this| {
+                    crate::js::modules::module_fetch_inputs(&this.world.borrow(), name.as_str())
+                });
+                self.start_module_job(
+                    realm,
+                    inputs,
+                    ModuleContinuation::Deferred { element },
+                    Some(element),
+                    ModuleRoot::Inline {
+                        name,
+                        source: text.clone(),
+                        base_url,
+                    },
+                    true,
+                );
             }
             crate::js::ScriptElementSource::Src(src) => match self.resolve_dial_url(src) {
                 Ok(url) => {
@@ -3913,28 +4003,34 @@ impl Document {
                         self.fire_csp_violations(element, &violations);
                     }
                     if crate::csp::blocks(&violations) {
-                        return DeferredModule::Blocked(element);
+                        self.deferred_modules.push(DeferredModule::Blocked(element));
+                        return;
                     }
-                    self.with_module_root(Some(element), |this| {
-                        this.js
-                            .as_ref()
-                            .map_or(Ok(()), |js| js.declare_external_module(url.as_str()))
-                    })
+                    self.deferred_modules
+                        .push(DeferredModule::Waiting { element });
+                    let inputs = self.with_module_root(Some(element), |this| {
+                        crate::js::modules::module_fetch_inputs(&this.world.borrow(), url.as_str())
+                    });
+                    self.start_module_job(
+                        realm,
+                        inputs,
+                        ModuleContinuation::Deferred { element },
+                        Some(element),
+                        ModuleRoot::External(url),
+                        true,
+                    );
                 }
-                Err(_) => return DeferredModule::Failed,
+                Err(_) => self.deferred_modules.push(DeferredModule::Failed),
             },
-        };
-        if declared.is_err() {
-            DeferredModule::Failed
-        } else {
-            DeferredModule::Ready { element, source }
         }
     }
 
     fn run_deferred_modules(&mut self) {
         let modules = std::mem::take(&mut self.deferred_modules);
+        let mut waiting = Vec::new();
         for module in modules {
             match module {
+                DeferredModule::Waiting { .. } => waiting.push(module),
                 DeferredModule::Blocked(element) => self.tasks.push(
                     crate::task_queue::TaskSource::DomManipulation,
                     crate::document::Task::NodeError(element),
@@ -3943,24 +4039,18 @@ impl Document {
                     self.record_event(RendererEvent::ScriptFailed);
                     self.adopt_js_work();
                 }
-                DeferredModule::Ready { element, source } => {
-                    match self.run_module_body(element, source) {
-                        None => self.tasks.push(
-                            crate::task_queue::TaskSource::DomManipulation,
-                            crate::document::Task::NodeError(element),
-                        ),
-                        Some(result) => {
-                            if result.is_err() {
-                                self.record_event(RendererEvent::ScriptFailed);
-                            } else {
-                                self.fire_js(|js| js.fire_node_load(element));
-                            }
-                            self.adopt_js_work();
+                DeferredModule::Ready { element, name } => {
+                    match self.eval_module_script(element, &name) {
+                        Err(_) => self.record_event(RendererEvent::ScriptFailed),
+                        Ok(()) => {
+                            self.fire_js(|js| js.fire_node_load(element));
                         }
                     }
+                    self.adopt_js_work();
                 }
             }
         }
+        self.deferred_modules = waiting;
     }
 
     // https://html.spec.whatwg.org/multipage/semantics.html#attr-meta-http-equiv-refresh

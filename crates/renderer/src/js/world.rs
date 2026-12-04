@@ -1290,6 +1290,14 @@ impl EventTargetState {
 }
 
 pub(crate) enum RealmRequest {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+    DynamicImport {
+        realm: crate::task_queue::RealmId,
+        token: rquickjs::Persistent<rquickjs::Value<'static>>,
+        basename: String,
+        specifier: String,
+        credentials: net::cors::CredentialsMode,
+    },
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened(u32),
     Timer(super::TimeoutRequest),
@@ -1368,6 +1376,8 @@ pub(crate) struct DocumentState {
     pub current_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
     pub(crate) module_fetch_root: Option<NodeId>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+    pub(crate) module_map: crate::js::modules::ModuleMap,
     // https://tc39.es/ecma262/#sec-hostresolveimportedmodule
     pub(crate) current_script_url: Option<Url>,
     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
@@ -1460,6 +1470,7 @@ impl DocumentState {
         self.decoders.clear();
         self.current_script = None;
         self.module_fetch_root = None;
+        self.module_map.clear();
         self.current_script_url = None;
         self.module_client_origin = None;
         self.module_credentials = None;
@@ -3107,6 +3118,27 @@ impl World {
         self.outbox
             .borrow_mut()
             .push_back(RealmRequest::DocumentOpened(document));
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+    pub(crate) fn queue_dynamic_import(
+        &self,
+        realm: crate::task_queue::RealmId,
+        token: rquickjs::Value<'_>,
+        basename: &str,
+        specifier: &str,
+        credentials: net::cors::CredentialsMode,
+    ) {
+        let ctx = token.ctx().clone();
+        self.outbox
+            .borrow_mut()
+            .push_back(RealmRequest::DynamicImport {
+                realm,
+                token: rquickjs::Persistent::save(&ctx, token),
+                basename: basename.to_owned(),
+                specifier: specifier.to_owned(),
+                credentials,
+            });
     }
 
     // https://w3c.github.io/webappsec-csp/#meta-element

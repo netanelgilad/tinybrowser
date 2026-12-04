@@ -1,5 +1,8 @@
 use std::time::{Duration, Instant};
 
+use url::Url;
+
+use super::modules::{ModuleContinuation, ModuleRoot};
 use super::{CompletedDial, DialContext, Document, MAX_PENDING_JS_FETCHES, QueuedDial, Task};
 use crate::document::dials::AdoptedDials;
 use crate::dom::tree::NodeId;
@@ -338,6 +341,13 @@ impl Document {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
             RealmRequest::Script(element) => self.queue_dynamic_script(element),
+            RealmRequest::DynamicImport {
+                realm,
+                token,
+                basename,
+                specifier,
+                credentials,
+            } => self.start_dynamic_import(realm, token, &basename, &specifier, credentials),
             RealmRequest::DeclarativeRefresh(value) => {
                 self.start_declarative_refresh(&value);
             }
@@ -469,22 +479,7 @@ impl Document {
         }
         if let crate::js::Script::Module(source) = script {
             // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module
-            match self.run_module_body(element, source) {
-                None => self
-                    .tasks
-                    .push(TaskSource::DomManipulation, Task::NodeError(element)),
-                Some(result) => {
-                    if result.is_err() {
-                        self.record_event(RendererEvent::ScriptFailed);
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeError(element));
-                    } else {
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeLoad(element));
-                    }
-                    self.adopt_js_work();
-                }
-            }
+            self.start_dynamic_module(element, source);
             return;
         }
         let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src)) = script else {
@@ -563,26 +558,56 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
-    pub(super) fn run_module_body(
+    fn start_dynamic_module(
         &mut self,
         element: crate::dom::tree::NodeId,
         source: crate::js::ScriptElementSource,
-    ) -> Option<Result<(), crate::js::JsError>> {
-        let result = match source {
-            crate::js::ScriptElementSource::Inline { source, .. } => {
-                let violations = self.inline_script_violations(&source, element);
+    ) {
+        if !self.ensure_js_ok() {
+            self.tasks
+                .push(TaskSource::DomManipulation, Task::NodeError(element));
+            return;
+        }
+        let realm = self.world.borrow().realm_id();
+        match source {
+            crate::js::ScriptElementSource::Inline { source: text, .. } => {
+                let violations = self.inline_script_violations(&text, element);
                 if !violations.is_empty() {
                     self.fire_csp_violations(element, &violations);
                 }
                 if crate::csp::blocks(&violations) {
-                    return None;
+                    self.tasks
+                        .push(TaskSource::DomManipulation, Task::NodeError(element));
+                    return;
                 }
-                let name = format!("{}#inline-module-{element:?}", self.url);
-                self.with_module_root(Some(element), |this| {
-                    this.js
-                        .as_ref()
-                        .map_or(Ok(()), |js| js.eval_inline_module(&name, &source))
-                })
+                let Ok(name) = Url::parse(&format!("{}#inline-module-{element:?}", self.url))
+                else {
+                    self.tasks
+                        .push(TaskSource::DomManipulation, Task::NodeError(element));
+                    return;
+                };
+                let base_url = self
+                    .world
+                    .borrow()
+                    .doc()
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| self.url.clone());
+                let inputs = self.with_module_root(Some(element), |this| {
+                    crate::js::modules::module_fetch_inputs(&this.world.borrow(), name.as_str())
+                });
+                self.start_module_job(
+                    realm,
+                    inputs,
+                    ModuleContinuation::DynamicScript { element },
+                    Some(element),
+                    ModuleRoot::Inline {
+                        name,
+                        source: text,
+                        base_url,
+                    },
+                    true,
+                );
             }
             crate::js::ScriptElementSource::Src(src) => match self.resolve_dial_url(&src) {
                 Ok(url) => {
@@ -591,20 +616,40 @@ impl Document {
                         self.fire_csp_violations(element, &violations);
                     }
                     if crate::csp::blocks(&violations) {
-                        return None;
+                        self.tasks
+                            .push(TaskSource::DomManipulation, Task::NodeError(element));
+                        return;
                     }
-                    self.with_module_root(Some(element), |this| {
-                        this.js
-                            .as_ref()
-                            .map_or(Ok(()), |js| js.eval_external_module(url.as_str()))
-                    })
+                    let inputs = self.with_module_root(Some(element), |this| {
+                        crate::js::modules::module_fetch_inputs(&this.world.borrow(), url.as_str())
+                    });
+                    self.start_module_job(
+                        realm,
+                        inputs,
+                        ModuleContinuation::DynamicScript { element },
+                        Some(element),
+                        ModuleRoot::External(url),
+                        true,
+                    );
                 }
-                Err(_) => Err(crate::js::JsError::Engine(
-                    "invalid module script URL".into(),
-                )),
+                Err(_) => self
+                    .tasks
+                    .push(TaskSource::DomManipulation, Task::NodeError(element)),
             },
-        };
-        Some(result)
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    pub(super) fn eval_module_script(
+        &mut self,
+        element: crate::dom::tree::NodeId,
+        name: &Url,
+    ) -> Result<(), crate::js::JsError> {
+        self.with_module_root(Some(element), |this| {
+            this.js
+                .as_ref()
+                .map_or(Ok(()), |js| js.eval_cached_module(name.as_str()))
+        })
     }
 
     // https://fetch.spec.whatwg.org/#keepalive-flag

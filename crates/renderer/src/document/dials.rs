@@ -218,6 +218,7 @@ fn delays_load(context: DialContext) -> bool {
             destination: Some(crate::csp::Destination::Img),
             ..
         } => false,
+        DialContext::ModuleScript { delays_load, .. } => delays_load,
         DialContext::ClassicScript { .. }
         | DialContext::FrameLoad { .. }
         | DialContext::BlitzResource { .. } => true,

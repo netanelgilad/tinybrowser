@@ -467,6 +467,58 @@ impl SharedJsRuntime {
             // https://tc39.es/ecma262/#sec-abstract-operations-for-sharedarraybuffer-objects
             runtime.install_shared_array_buffer_hooks();
             runtime.set_loader(modules::WebModuleResolver, modules::WebModuleLoader);
+            // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+            runtime.set_dynamic_import_handler(Some(Box::new(
+                |ctx, basename, specifier, token| {
+                    let Some(world) = bindings::try_world(&ctx) else {
+                        return;
+                    };
+                    let worker = matches!(
+                        world.borrow().kind,
+                        world::GlobalKind::DedicatedWorker { .. }
+                            | world::GlobalKind::SharedWorker { .. }
+                    );
+                    if worker {
+                        if let Ok(promise) =
+                            rquickjs::Module::load_dynamic(&ctx, basename, specifier)
+                        {
+                            let _ =
+                                rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
+                        } else {
+                            let exception = ctx.catch();
+                            let _ = rquickjs::module::finish_dynamic_import(
+                                &ctx,
+                                token,
+                                Err(exception),
+                            );
+                        }
+                    } else {
+                        let realm = world.borrow().realm_id();
+                        // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+                        let script = {
+                            let world = world.borrow();
+                            let doc = world.doc();
+                            doc.state.module_fetch_root.or(doc.state.current_script)
+                        };
+                        let credentials =
+                            script.map_or(net::cors::CredentialsMode::SameOrigin, |element| {
+                                let world = world.borrow();
+                                crate::protocol::cross_origin_credentials(
+                                    crate::protocol::cross_origin(
+                                        world.subresource_options(element).crossorigin,
+                                    ),
+                                )
+                            });
+                        world.borrow().queue_dynamic_import(
+                            realm,
+                            token,
+                            basename,
+                            specifier,
+                            credentials,
+                        );
+                    }
+                },
+            )));
             // https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections
             runtime.set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, handled| {
@@ -721,52 +773,112 @@ impl JsRealm {
         })
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-an-inline-module-script-graph
-    pub(crate) fn declare_inline_module(&self, name: &str, source: &str) -> Result<(), JsError> {
-        self.enter_script_url(name, || {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
+    pub(crate) fn declare_module(
+        &self,
+        url: &str,
+    ) -> std::result::Result<Vec<Url>, modules::DynamicImportError> {
+        let kind = std::cell::Cell::new(modules::DynamicImportError::Parse);
+        let result = self.enter_script_url(url, || {
             self.with_budget(None, MicrotaskCheckpoint::Defer, || {
-                self.context.with(|ctx| {
-                    let _ = modules::declare_inline(&ctx, name, source)?;
-                    Ok(())
-                })
+                self.context
+                    .with(|ctx| match modules::declare_cached(&ctx, url) {
+                        Ok((_, requests)) => Ok(requests),
+                        Err(error) => {
+                            if error.is_resolving() {
+                                kind.set(modules::DynamicImportError::Fetch);
+                            }
+                            Err(error.into())
+                        }
+                    })
             })
-        })
+        });
+        result.map_err(|_| kind.get())
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-    pub(crate) fn declare_external_module(&self, url: &str) -> Result<(), JsError> {
-        self.enter_script_url(url, || {
-            self.with_budget(None, MicrotaskCheckpoint::Defer, || {
-                self.context.with(|ctx| {
-                    let _ = modules::load_module(&ctx, url)?;
-                    Ok(())
-                })
-            })
-        })
-    }
-
-    pub(crate) fn eval_inline_module(&self, name: &str, source: &str) -> Result<(), JsError> {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    pub(crate) fn eval_cached_module(&self, name: &str) -> Result<(), JsError> {
         self.enter_script_url(name, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    let module = modules::declare_inline(&ctx, name, source)?;
-                    let (_, promise) = module.eval()?;
-                    promise.finish::<()>()?;
+                    modules::eval_cached(&ctx, name)?;
                     Ok(())
                 })
             })
         })
     }
 
-    pub(crate) fn eval_external_module(&self, url: &str) -> Result<(), JsError> {
-        self.enter_script_url(url, || {
-            self.with_budget(None, MicrotaskCheckpoint::Perform, || {
-                self.context.with(|ctx| {
-                    let module = modules::load_module(&ctx, url)?;
-                    let (_, promise) = module.eval()?;
-                    promise.finish::<()>()?;
-                    Ok(())
-                })
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostresolveimportedmodule
+    pub(crate) fn resolve_module_reference(
+        &self,
+        basename: &str,
+        specifier: &str,
+    ) -> Option<(Url, Url)> {
+        let world = self.world.borrow_mut();
+        let base = Url::parse(basename)
+            .ok()
+            .or_else(|| world.doc().state.current_script_url.clone())
+            .or_else(|| world.doc().base_url.clone())
+            .unwrap_or_else(|| world.doc().document_url.clone());
+        let base = world
+            .doc()
+            .state
+            .module_map
+            .get(&base)
+            .map_or(base, |module| module.base_url.clone());
+        modules::resolve_module_specifier(&world, &base, specifier)
+            .ok()
+            .map(|url| (base, url))
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+    pub(crate) fn finish_dynamic_import(
+        &self,
+        token: Persistent<Value<'static>>,
+        basename: &str,
+        specifier: &str,
+    ) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let token = token.restore(&ctx)?;
+                if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+                    self.runtime
+                        .finish_dynamic_import(&ctx, token, Ok(promise))?;
+                } else {
+                    let exception = ctx.catch();
+                    self.runtime
+                        .finish_dynamic_import(&ctx, token, Err(exception))?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+    pub(crate) fn fail_dynamic_import(
+        &self,
+        token: Persistent<Value<'static>>,
+        specifier: &str,
+        error: modules::DynamicImportError,
+    ) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let token = token.restore(&ctx)?;
+                match error {
+                    modules::DynamicImportError::Fetch => {
+                        let message =
+                            format!("Failed to fetch dynamically imported module: {specifier}");
+                        let _ = Exception::throw_type(&ctx, &message);
+                    }
+                    modules::DynamicImportError::Parse => {
+                        let message = format!("Failed to parse module: {specifier}");
+                        let _ = Exception::throw_syntax(&ctx, &message);
+                    }
+                }
+                let exception = ctx.catch();
+                self.runtime
+                    .finish_dynamic_import(&ctx, token, Err(exception))?;
+                Ok(())
             })
         })
     }
@@ -2069,18 +2181,45 @@ impl JsRealm {
                 },
             ),
         )?;
-        let begin_timer = world.clone();
+        let eval_world = world.clone();
         bridge::object(ctx)?.set(
-            "__tbTimerStringBegin",
-            Func::from(move || {
-                begin_timer.borrow().timer_string.set(true);
-            }),
+            "__tbTimerEval",
+            Func::from(
+                move |ctx: Ctx<'_>, code: String, base: String| -> rquickjs::Result<()> {
+                    let previous = {
+                        let world = eval_world.borrow();
+                        let mut doc = world.doc_mut();
+                        let previous = doc.state.current_script_url.take();
+                        doc.state.current_script_url = Url::parse(&base).ok();
+                        world.timer_string.set(true);
+                        previous
+                    };
+                    let mut options = rquickjs::context::EvalOptions::default();
+                    options.strict = false;
+                    options.filename = Some(base);
+                    let result = ctx
+                        .eval_with_options::<Value, _>(code.as_str(), options)
+                        .map(|_| ());
+                    let world = eval_world.borrow();
+                    world.doc_mut().state.current_script_url = previous;
+                    world.timer_string.set(false);
+                    result
+                },
+            ),
         )?;
-        let end_timer = world.clone();
+        // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+        let script_base = world.clone();
         bridge::object(ctx)?.set(
-            "__tbTimerStringEnd",
-            Func::from(move || {
-                end_timer.borrow().timer_string.set(false);
+            "__tbCurrentScriptBase",
+            Func::from(move || -> String {
+                let script_base = script_base.borrow();
+                let doc = script_base.doc();
+                doc.state
+                    .current_script_url
+                    .clone()
+                    .or_else(|| doc.base_url.clone())
+                    .unwrap_or_else(|| doc.document_url.clone())
+                    .to_string()
             }),
         )?;
         // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy

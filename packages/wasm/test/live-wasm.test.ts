@@ -36,6 +36,12 @@ const BLOCKED_PATH = "/blocked";
 const BLOCKED_SCRIPT_PATH = "/blocked.js";
 const MODULE_PATH = "/module";
 const MODULE_SCRIPT_PATH = "/module.js";
+const MODULE_CHAIN_PATH = "/module-chain";
+const MODULE_CHAIN_A_PATH = "/chain-a.js";
+const MODULE_CHAIN_B_PATH = "/chain-b.js";
+const MODULE_DYNAMIC_PATH = "/module-dynamic";
+const MODULE_DYNAMIC_ROOT_PATH = "/dynamic-root.js";
+const MODULE_DYNAMIC_LEAF_PATH = "/dynamic-leaf.js";
 const ECHO_PATH = "/echo";
 const MULTI_PATH = "/multi";
 
@@ -179,6 +185,58 @@ async function startLiveServer(): Promise<LiveServer> {
       response.end(
         "document.getElementById('mark').dataset.moduleRan = 'yes';",
       );
+      return;
+    }
+    if (url === MODULE_CHAIN_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">chain page</p><script type="module" src="${MODULE_CHAIN_A_PATH}"></script></body></html>`,
+      );
+      return;
+    }
+    if (url === MODULE_CHAIN_A_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end(
+        `import "${MODULE_CHAIN_B_PATH}";\ndocument.getElementById('mark').dataset.a = 'yes';\nwindow.__chainA = 'a';\n`,
+      );
+      return;
+    }
+    if (url === MODULE_CHAIN_B_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end(
+        "document.getElementById('mark').dataset.b = 'yes';\nwindow.__chainB = 'b';\n",
+      );
+      return;
+    }
+    if (url === MODULE_DYNAMIC_PATH) {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">dynamic page</p><script type="module" src="${MODULE_DYNAMIC_ROOT_PATH}"></script></body></html>`,
+      );
+      return;
+    }
+    if (url === MODULE_DYNAMIC_ROOT_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end(
+        `import("${MODULE_DYNAMIC_LEAF_PATH}").then((module) => { document.getElementById('mark').dataset.dynamic = module.value; });\n`,
+      );
+      return;
+    }
+    if (url === MODULE_DYNAMIC_LEAF_PATH) {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end("export const value = 'leaf';\n");
+      return;
+    }
+    if (url === "/timer-probe") {
+      response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      response.end(
+        `<!doctype html><html><body><p id="mark">timer</p><script>window.result = 'pending'; setTimeout("import('/timer-leaf.js').then(function () { window.result = 'ok'; }, function (error) { window.result = 'err:' + error.name; })", 0);</script></body></html>`,
+      );
+      return;
+    }
+    if (url === "/timer-leaf.js") {
+      response.writeHead(200, { "content-type": "text/javascript" });
+      response.end("export const value = 'timer-leaf';\n");
       return;
     }
     if (url === ECHO_PATH) {
@@ -740,6 +798,7 @@ describe("live Wasm integration", () => {
         const owner = tab.owner();
         expect(browser.bridge.inFlightFor(owner)).toBe(1);
 
+        const owner = tab.owner();
         tab.dispose();
         expect(browser.bridge.inFlightFor(owner)).toBe(0);
       } finally {
@@ -1129,6 +1188,80 @@ describe("live Wasm 0.9.0 surface", () => {
         expect(tab.eval("document.getElementById('mark').textContent")).toBe(
           "module page",
         );
+        expect(
+          tab.eval("document.getElementById('mark').dataset.moduleRan"),
+        ).toBe("yes");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("a static module import chain runs every module", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://module.test/");
+      try {
+        const navigation = await tab.goto(
+          `${live.baseUrl}${MODULE_CHAIN_PATH}`,
+          { waitUntil: "load", timeoutMs: 5_000 },
+        );
+        expect(navigation.ok).toBe(true);
+        expect(navigation.reason).toBe("load");
+        expect(tab.eval("window.__chainA")).toBe("a");
+        expect(tab.eval("window.__chainB")).toBe("b");
+        expect(tab.eval("document.getElementById('mark').dataset.a")).toBe(
+          "yes",
+        );
+        expect(tab.eval("document.getElementById('mark').dataset.b")).toBe(
+          "yes",
+        );
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("a dynamic import resolves after the module script runs", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://module.test/");
+      try {
+        const navigation = await tab.goto(
+          `${live.baseUrl}${MODULE_DYNAMIC_PATH}`,
+          { waitUntil: "load", timeoutMs: 5_000 },
+        );
+        expect(navigation.ok).toBe(true);
+        const value = await stepUntil(
+          tab,
+          "document.getElementById('mark').dataset.dynamic || ''",
+          (result) => result === "leaf",
+        );
+        expect(value).toBe("leaf");
+      } finally {
+        tab.dispose();
+        context.dispose();
+      }
+    });
+  });
+
+  test("a timer-string dynamic import resolves", async () => {
+    await withBrowser(async (browser) => {
+      const context = browser.createContext();
+      const tab = context.openTab("http://module.test/");
+      try {
+        await tab.goto(`${live.baseUrl}/timer-probe`, {
+          waitUntil: "load",
+          timeoutMs: 5_000,
+        });
+        const value = await stepUntil(
+          tab,
+          "window.result || 'missing'",
+          (result) => result !== "pending" && result !== "missing",
+        );
+        expect(value).toBe("ok");
       } finally {
         tab.dispose();
         context.dispose();
