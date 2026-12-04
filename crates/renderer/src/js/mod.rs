@@ -509,7 +509,13 @@ impl SharedJsRuntime {
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-fn dynamic_import<'js>(ctx: Ctx<'js>, basename: &str, specifier: &str, token: Value<'js>) {
+fn dynamic_import<'js>(
+    ctx: Ctx<'js>,
+    basename: &str,
+    specifier: &str,
+    attributes: Option<Value<'js>>,
+    token: Value<'js>,
+) {
     let Some(world) = bindings::try_world(&ctx) else {
         return;
     };
@@ -518,7 +524,7 @@ fn dynamic_import<'js>(ctx: Ctx<'js>, basename: &str, specifier: &str, token: Va
         world::GlobalKind::DedicatedWorker { .. } | world::GlobalKind::SharedWorker { .. }
     );
     if worker {
-        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, attributes) {
             let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
         } else {
             let exception = ctx.catch();
@@ -544,12 +550,8 @@ fn dynamic_import<'js>(ctx: Ctx<'js>, basename: &str, specifier: &str, token: Va
         let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
         return;
     };
-    if rquickjs::Module::get_loaded(&ctx, url.as_str())
-        .ok()
-        .flatten()
-        .is_some()
-    {
-        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+    if modules::module_graph_loaded(&world.borrow(), &url) {
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None) {
             let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
         } else {
             let exception = ctx.catch();
@@ -838,7 +840,8 @@ impl JsRealm {
         self.with_budget(None, MicrotaskCheckpoint::Perform, || {
             self.context.with(|ctx| {
                 let token = token.restore(&ctx)?;
-                if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+                if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier, None)
+                {
                     self.runtime
                         .finish_dynamic_import(&ctx, token, Ok(promise))?;
                 } else {
@@ -888,7 +891,26 @@ impl JsRealm {
                     let Ok(module) = modules::load_module(&ctx, url) else {
                         return Ok(Some(WorkerScriptError::Parse));
                     };
-                    let Ok((_, promise)) = module.eval() else {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+                    let previous = {
+                        let world = self.world.borrow();
+                        let mut doc = world.doc_mut();
+                        let previous = (
+                            doc.state.declaring_module,
+                            doc.state.current_script_url.take(),
+                        );
+                        doc.state.declaring_module = true;
+                        doc.state.current_script_url = Url::parse(url).ok();
+                        previous
+                    };
+                    let evaluated = module.eval();
+                    {
+                        let world = self.world.borrow();
+                        let mut doc = world.doc_mut();
+                        doc.state.declaring_module = previous.0;
+                        doc.state.current_script_url = previous.1;
+                    }
+                    let Ok((_, promise)) = evaluated else {
                         return Ok(Some(WorkerScriptError::Parse));
                     };
                     // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model

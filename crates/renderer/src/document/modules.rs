@@ -535,6 +535,9 @@ impl Document {
                 self.settle_deferred_module(element, job.name, error.is_some());
             }
             ModuleContinuation::DynamicScript { element } => {
+                if !self.element_in_document(element) {
+                    return;
+                }
                 if error.is_some() {
                     self.record_event(crate::protocol::RendererEvent::ScriptFailed);
                     self.tasks
@@ -577,7 +580,7 @@ impl Document {
             )
         }) {
             *module = if failed {
-                super::DeferredModule::Failed
+                super::DeferredModule::Failed(element)
             } else {
                 super::DeferredModule::Ready { element, name }
             };

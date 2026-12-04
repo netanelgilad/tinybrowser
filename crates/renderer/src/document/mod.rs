@@ -599,7 +599,7 @@ enum DeferredModule {
         name: Url,
     },
     Blocked(crate::dom::tree::NodeId),
-    Failed,
+    Failed(crate::dom::tree::NodeId),
 }
 
 impl Drop for Document {
@@ -3904,6 +3904,11 @@ impl Document {
         let scripts =
             std::mem::take(&mut self.world.borrow().doc_mut().state.deferred_parser_scripts);
         for element in scripts {
+            let script = crate::js::script_at(&self.world.borrow(), element);
+            let Some(crate::js::Script::Module(source)) = script else {
+                self.queue_dynamic_script(element);
+                continue;
+            };
             let started = self
                 .world
                 .borrow()
@@ -3917,22 +3922,24 @@ impl Document {
             if let Some(mut parsed) = self.world.borrow().document_mut(element) {
                 parsed.document.mark_script_started(element.node);
             }
-            // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-            let script = crate::js::script_at(&self.world.borrow(), element);
-            match script {
-                Some(crate::js::Script::Module(source)) => {
-                    self.prepare_deferred_module(element, &source);
-                }
-                Some(crate::js::Script::Classic(_) | crate::js::Script::ImportMap(_)) | None => {
-                    self.queue_dynamic_script(element);
-                }
-            }
+            self.prepare_deferred_module(element, &source);
         }
         self.running_scripts -= 1;
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
     // https://html.spec.whatwg.org/multipage/dom.html#dom-document-currentscript
+    pub(super) fn element_in_document(&self, element: crate::dom::tree::NodeId) -> bool {
+        let world = self.world.borrow();
+        world.main_document_id() == Some(element.document)
+            && world
+                .with_document(element, |parsed| {
+                    crate::dom::tree::is_connected(&parsed.document.base, element.node)
+                })
+                .unwrap_or(false)
+    }
+
     pub(in crate::document) fn with_module_root<R>(
         &mut self,
         element: Option<crate::dom::tree::NodeId>,
@@ -3953,8 +3960,12 @@ impl Document {
         element: crate::dom::tree::NodeId,
         source: &crate::js::ScriptElementSource,
     ) {
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+        if !self.element_in_document(element) {
+            return;
+        }
         if !self.ensure_js_ok() {
-            self.deferred_modules.push(DeferredModule::Failed);
+            self.deferred_modules.push(DeferredModule::Failed(element));
             return;
         }
         let realm = self.world.borrow().realm_id();
@@ -3970,7 +3981,7 @@ impl Document {
                 }
                 let Ok(name) = Url::parse(&format!("{}#inline-module-{element:?}", self.url))
                 else {
-                    self.deferred_modules.push(DeferredModule::Failed);
+                    self.deferred_modules.push(DeferredModule::Failed(element));
                     return;
                 };
                 let base_url = self
@@ -4022,7 +4033,7 @@ impl Document {
                         true,
                     );
                 }
-                Err(_) => self.deferred_modules.push(DeferredModule::Failed),
+                Err(_) => self.deferred_modules.push(DeferredModule::Failed(element)),
             },
         }
     }
@@ -4037,18 +4048,24 @@ impl Document {
                     crate::task_queue::TaskSource::DomManipulation,
                     crate::document::Task::NodeError(element),
                 ),
-                DeferredModule::Failed => {
+                DeferredModule::Failed(element) => {
                     self.record_event(RendererEvent::ScriptFailed);
+                    self.tasks.push(
+                        crate::task_queue::TaskSource::DomManipulation,
+                        crate::document::Task::NodeError(element),
+                    );
                     self.adopt_js_work();
                 }
                 DeferredModule::Ready { element, name } => {
-                    match self.eval_module_script(element, &name) {
-                        Err(_) => self.record_event(RendererEvent::ScriptFailed),
-                        Ok(()) => {
-                            self.fire_js(|js| js.fire_node_load(element));
+                    if self.element_in_document(element) {
+                        match self.eval_module_script(element, &name) {
+                            Err(_) => self.record_event(RendererEvent::ScriptFailed),
+                            Ok(()) => {
+                                self.fire_js(|js| js.fire_node_load(element));
+                            }
                         }
+                        self.adopt_js_work();
                     }
-                    self.adopt_js_work();
                 }
             }
         }

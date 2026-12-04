@@ -368,6 +368,29 @@ impl Resolver for WebModuleResolver {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#module-map
+pub(crate) fn module_graph_loaded(world: &super::World, url: &Url) -> bool {
+    let mut pending = vec![url.clone()];
+    let mut seen = HashSet::new();
+    while let Some(url) = pending.pop() {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let requests = {
+            let doc = world.doc();
+            match doc.state.module_map.get(&url) {
+                Some(module) => match &module.requests {
+                    Some(requests) => requests.clone(),
+                    None => return false,
+                },
+                None => return false,
+            }
+        };
+        pending.extend(requests);
+    }
+    true
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostresolveimportedmodule
 pub(crate) fn resolve_module_reference(
     world: &super::World,
