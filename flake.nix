@@ -6,8 +6,9 @@
     # mbx (mr boxington) shares compiler outputs across checkouts. Its cargo
     # wrapper goes first on PATH below, so plain `cargo` builds through it.
     mbx = {
-      # Pinned to the release CI runs (jdx/mr-boxington-action `version`), so a
-      # cache format change lands in both places together.
+      # Pinned to mbx 2.0.0. The CI benchmark uses the same release through
+      # jdx/mr-boxington-action's `version` input, so a cache format change
+      # lands in both places together.
       url = "github:jdx/mr-boxington/v2.0.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
