@@ -204,6 +204,8 @@ jobs:
           # prefix would restore another job's target tree.
           cache-generation: check-objects
           github-cache-mode: objects
+          isolate-objects-cache: true
+          clean-target-before-export: true
           save-on-workflow-dispatch: true
       - name: Route cargo through mbx
         # The objects payload carries mbx's compiler results, including the
