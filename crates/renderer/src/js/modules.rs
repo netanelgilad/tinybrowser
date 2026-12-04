@@ -368,6 +368,28 @@ impl Resolver for WebModuleResolver {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#hostresolveimportedmodule
+pub(crate) fn resolve_module_reference(
+    world: &super::World,
+    basename: &str,
+    specifier: &str,
+) -> Option<(Url, Url)> {
+    let base = Url::parse(basename)
+        .ok()
+        .or_else(|| world.doc().state.current_script_url.clone())
+        .or_else(|| world.doc().base_url.clone())
+        .unwrap_or_else(|| world.doc().document_url.clone());
+    let base = world
+        .doc()
+        .state
+        .module_map
+        .get(&base)
+        .map_or(base, |module| module.base_url.clone());
+    resolve_module_specifier(world, &base, specifier)
+        .ok()
+        .map(|url| (base, url))
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-specifier
 pub(crate) fn resolve_module_specifier(
     world: &super::World,

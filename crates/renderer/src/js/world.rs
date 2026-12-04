@@ -1289,15 +1289,19 @@ impl EventTargetState {
     }
 }
 
+pub(crate) struct DynamicImportRequest {
+    pub(crate) realm: crate::task_queue::RealmId,
+    pub(crate) token: rquickjs::Persistent<rquickjs::Value<'static>>,
+    pub(crate) basename: String,
+    pub(crate) specifier: String,
+    pub(crate) base_url: url::Url,
+    pub(crate) url: url::Url,
+    pub(crate) credentials: net::cors::CredentialsMode,
+}
+
 pub(crate) enum RealmRequest {
     // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-    DynamicImport {
-        realm: crate::task_queue::RealmId,
-        token: rquickjs::Persistent<rquickjs::Value<'static>>,
-        basename: String,
-        specifier: String,
-        credentials: net::cors::CredentialsMode,
-    },
+    DynamicImport(DynamicImportRequest),
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
     DocumentOpened(u32),
     Timer(super::TimeoutRequest),
@@ -3121,24 +3125,10 @@ impl World {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-    pub(crate) fn queue_dynamic_import(
-        &self,
-        realm: crate::task_queue::RealmId,
-        token: rquickjs::Value<'_>,
-        basename: &str,
-        specifier: &str,
-        credentials: net::cors::CredentialsMode,
-    ) {
-        let ctx = token.ctx().clone();
+    pub(crate) fn queue_dynamic_import(&self, request: DynamicImportRequest) {
         self.outbox
             .borrow_mut()
-            .push_back(RealmRequest::DynamicImport {
-                realm,
-                token: rquickjs::Persistent::save(&ctx, token),
-                basename: basename.to_owned(),
-                specifier: specifier.to_owned(),
-                credentials,
-            });
+            .push_back(RealmRequest::DynamicImport(request));
     }
 
     // https://w3c.github.io/webappsec-csp/#meta-element

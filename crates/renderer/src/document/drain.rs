@@ -341,13 +341,7 @@ impl Document {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
             RealmRequest::Script(element) => self.queue_dynamic_script(element),
-            RealmRequest::DynamicImport {
-                realm,
-                token,
-                basename,
-                specifier,
-                credentials,
-            } => self.start_dynamic_import(realm, token, &basename, &specifier, credentials),
+            RealmRequest::DynamicImport(request) => self.start_dynamic_import(request),
             RealmRequest::DeclarativeRefresh(value) => {
                 self.start_declarative_refresh(&value);
             }

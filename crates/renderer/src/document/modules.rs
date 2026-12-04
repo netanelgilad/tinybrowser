@@ -14,6 +14,8 @@ use crate::js::modules::{
 use crate::protocol::{DialOutcome, ResponseBody};
 use crate::task_queue::{RealmId, TaskSource};
 
+use crate::js::world;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ModuleJobId(u64);
 
@@ -602,23 +604,16 @@ impl Document {
         let _ = self.check_load();
     }
 
-    pub(super) fn start_dynamic_import(
-        &mut self,
-        realm: RealmId,
-        token: rquickjs::Persistent<rquickjs::Value<'static>>,
-        basename: &str,
-        specifier: &str,
-        credentials: net::cors::CredentialsMode,
-    ) {
-        let resolved = self
-            .realm_js(realm)
-            .and_then(|js| js.resolve_module_reference(basename, specifier));
-        let Some((base_url, url)) = resolved else {
-            self.fire_realm(realm, |js| {
-                js.fail_dynamic_import(token, specifier, DynamicImportError::Fetch)
-            });
-            return;
-        };
+    pub(super) fn start_dynamic_import(&mut self, request: world::DynamicImportRequest) {
+        let world::DynamicImportRequest {
+            realm,
+            token,
+            basename,
+            specifier,
+            base_url,
+            url,
+            credentials,
+        } = request;
         let inputs = {
             let world = self.world.borrow();
             let mut inputs = module_fetch_inputs(&world, url.as_str());
@@ -636,8 +631,8 @@ impl Document {
             ModuleContinuation::Import {
                 realm,
                 token,
-                basename: basename.to_owned(),
-                specifier: specifier.to_owned(),
+                basename,
+                specifier,
             },
             None,
             ModuleRoot::External(url),

@@ -1443,7 +1443,7 @@ impl Worker {
                 );
             }
             RealmRequest::Script(_)
-            | RealmRequest::DynamicImport { .. }
+            | RealmRequest::DynamicImport(_)
             | RealmRequest::HistoryPush { .. }
             | RealmRequest::HistoryTraverse { .. }
             | RealmRequest::FragmentNavigation { .. }

@@ -468,57 +468,7 @@ impl SharedJsRuntime {
             runtime.install_shared_array_buffer_hooks();
             runtime.set_loader(modules::WebModuleResolver, modules::WebModuleLoader);
             // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-            runtime.set_dynamic_import_handler(Some(Box::new(
-                |ctx, basename, specifier, token| {
-                    let Some(world) = bindings::try_world(&ctx) else {
-                        return;
-                    };
-                    let worker = matches!(
-                        world.borrow().kind,
-                        world::GlobalKind::DedicatedWorker { .. }
-                            | world::GlobalKind::SharedWorker { .. }
-                    );
-                    if worker {
-                        if let Ok(promise) =
-                            rquickjs::Module::load_dynamic(&ctx, basename, specifier)
-                        {
-                            let _ =
-                                rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
-                        } else {
-                            let exception = ctx.catch();
-                            let _ = rquickjs::module::finish_dynamic_import(
-                                &ctx,
-                                token,
-                                Err(exception),
-                            );
-                        }
-                    } else {
-                        let realm = world.borrow().realm_id();
-                        // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
-                        let script = {
-                            let world = world.borrow();
-                            let doc = world.doc();
-                            doc.state.module_fetch_root.or(doc.state.current_script)
-                        };
-                        let credentials =
-                            script.map_or(net::cors::CredentialsMode::SameOrigin, |element| {
-                                let world = world.borrow();
-                                crate::protocol::cross_origin_credentials(
-                                    crate::protocol::cross_origin(
-                                        world.subresource_options(element).crossorigin,
-                                    ),
-                                )
-                            });
-                        world.borrow().queue_dynamic_import(
-                            realm,
-                            token,
-                            basename,
-                            specifier,
-                            credentials,
-                        );
-                    }
-                },
-            )));
+            runtime.set_dynamic_import_handler(Some(Box::new(dynamic_import)));
             // https://html.spec.whatwg.org/multipage/webappapis.html#unhandled-promise-rejections
             runtime.set_host_promise_rejection_tracker(Some(Box::new(
                 |ctx, promise, reason, handled| {
@@ -556,6 +506,76 @@ impl SharedJsRuntime {
         slot.as_ref()
             .map_err(|message| JsError::Engine(message.clone()))
     }
+}
+
+// https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
+fn dynamic_import<'js>(ctx: Ctx<'js>, basename: &str, specifier: &str, token: Value<'js>) {
+    let Some(world) = bindings::try_world(&ctx) else {
+        return;
+    };
+    let worker = matches!(
+        world.borrow().kind,
+        world::GlobalKind::DedicatedWorker { .. } | world::GlobalKind::SharedWorker { .. }
+    );
+    if worker {
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+            let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
+        } else {
+            let exception = ctx.catch();
+            let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
+        }
+        return;
+    }
+    let (resolved, script) = {
+        let world = world.borrow();
+        (
+            modules::resolve_module_reference(&world, basename, specifier),
+            world
+                .doc()
+                .state
+                .module_fetch_root
+                .or(world.doc().state.current_script),
+        )
+    };
+    let Some((base_url, url)) = resolved else {
+        let message = format!("Failed to fetch dynamically imported module: {specifier}");
+        let _ = Exception::throw_type(&ctx, &message);
+        let exception = ctx.catch();
+        let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
+        return;
+    };
+    if rquickjs::Module::get_loaded(&ctx, url.as_str())
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        if let Ok(promise) = rquickjs::Module::load_dynamic(&ctx, basename, specifier) {
+            let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Ok(promise));
+        } else {
+            let exception = ctx.catch();
+            let _ = rquickjs::module::finish_dynamic_import(&ctx, token, Err(exception));
+        }
+        return;
+    }
+    let credentials = script.map_or(net::cors::CredentialsMode::SameOrigin, |element| {
+        let world = world.borrow();
+        crate::protocol::cross_origin_credentials(crate::protocol::cross_origin(
+            world.subresource_options(element).crossorigin,
+        ))
+    });
+    let realm = world.borrow().realm_id();
+    let token = Persistent::save(&ctx, token);
+    world
+        .borrow()
+        .queue_dynamic_import(world::DynamicImportRequest {
+            realm,
+            token,
+            basename: basename.to_owned(),
+            specifier: specifier.to_owned(),
+            base_url,
+            url,
+            credentials,
+        });
 }
 
 pub(crate) struct JsRealm {
@@ -806,29 +826,6 @@ impl JsRealm {
                 })
             })
         })
-    }
-
-    // https://html.spec.whatwg.org/multipage/webappapis.html#hostresolveimportedmodule
-    pub(crate) fn resolve_module_reference(
-        &self,
-        basename: &str,
-        specifier: &str,
-    ) -> Option<(Url, Url)> {
-        let world = self.world.borrow_mut();
-        let base = Url::parse(basename)
-            .ok()
-            .or_else(|| world.doc().state.current_script_url.clone())
-            .or_else(|| world.doc().base_url.clone())
-            .unwrap_or_else(|| world.doc().document_url.clone());
-        let base = world
-            .doc()
-            .state
-            .module_map
-            .get(&base)
-            .map_or(base, |module| module.base_url.clone());
-        modules::resolve_module_specifier(&world, &base, specifier)
-            .ok()
-            .map(|url| (base, url))
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
