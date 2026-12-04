@@ -187,10 +187,6 @@
     "expected": "FAIL",
     "reason": "Error: page.goto: Protocol error (Page.navigate): Cannot navigate to invalid URL"
   },
-  "page-goto.spec.ts::should return from goto if new navigation is started": {
-    "expected": "FAIL",
-    "reason": "TimeoutError: page.goto: Timeout 2000ms exceeded."
-  },
   "page-goto.spec.ts::should return last response in redirect chain": {
     "expected": "FAIL",
     "reason": "Error: expect(received).toBe(expected) // Object.is equality"
