@@ -1,3 +1,4 @@
+// https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-window-open
 // https://html.spec.whatwg.org/multipage/nav-history-apis.html#concept-window-open-features-tokenize
 
 use crate::protocol::OpenerPolicy;
