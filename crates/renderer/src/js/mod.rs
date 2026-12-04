@@ -694,17 +694,6 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-module-script-tree
-    pub(crate) fn declare_external_module(&self, url: &str) -> Result<(), JsError> {
-        self.enter_script_url(url, || {
-            self.with_budget(None, MicrotaskCheckpoint::Defer, || {
-                self.context.with(|ctx| {
-                    let _ = modules::load_module(&ctx, url)?;
-                    Ok(())
-                })
-            })
-        })
-    }
-
     pub(crate) fn eval_inline_module(&self, name: &str, source: &str) -> Result<(), JsError> {
         self.enter_script_url(name, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -723,6 +712,24 @@ impl JsRealm {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
                     let module = modules::load_module(&ctx, url)?;
+                    let (_, promise) = module.eval()?;
+                    promise.finish::<()>()?;
+                    Ok(())
+                })
+            })
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script — the root module body arrived through the host's dial queue.
+    pub(crate) fn eval_external_module_source(
+        &self,
+        url: &str,
+        source: &str,
+    ) -> Result<(), JsError> {
+        self.enter_script_url(url, || {
+            self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+                self.context.with(|ctx| {
+                    let module = modules::declare_module(&ctx, url, source)?;
                     let (_, promise) = module.eval()?;
                     promise.finish::<()>()?;
                     Ok(())
@@ -2913,6 +2920,31 @@ pub(crate) fn parser_script_mode(world: &World, id: crate::dom::tree::NodeId) ->
         ParserScriptMode::Deferred
     } else {
         ParserScriptMode::Blocking
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#script-force-async
+pub(crate) fn dynamic_script_run_mode(
+    world: &World,
+    id: crate::dom::tree::NodeId,
+) -> crate::js::world::ScriptRunMode {
+    let has_async = world.document(id).is_some_and(|parsed| {
+        crate::dom::tree::attr(&parsed.document.base, id.node, "async").is_some()
+    });
+    if has_async || world.script_force_async(id) {
+        crate::js::world::ScriptRunMode::WhenReady
+    } else {
+        crate::js::world::ScriptRunMode::InOrder
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+pub(crate) fn parser_run_mode(mode: ParserScriptMode) -> crate::js::world::ScriptRunMode {
+    match mode {
+        ParserScriptMode::Deferred => crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
+        ParserScriptMode::Blocking | ParserScriptMode::AsSoonAsPossible => {
+            crate::js::world::ScriptRunMode::WhenReady
+        }
     }
 }
 

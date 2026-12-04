@@ -103,7 +103,12 @@ pub(crate) fn write(
         let suppressed = {
             let world_ref = world.borrow();
             let doc = world_ref.doc();
-            doc.state.ignore_opens_during_unload > 0 || doc.state.ignore_destructive_writes > 0
+            doc.state.ignore_opens_during_unload > 0
+                || doc
+                    .state
+                    .ignore_destructive_writes
+                    .get(&document)
+                    .is_some_and(|count| *count > 0)
         };
         if suppressed {
             return Ok(());
@@ -156,7 +161,9 @@ pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), Writ
             doc.state.pending_inline_script = None;
             doc.state.pending_blocking_script = None;
             doc.state.deferred_parser_scripts.clear();
-            doc.state.deferred_classic_scripts.clear();
+            doc.state.in_order_scripts.clear();
+            doc.state.classic_script_results.clear();
+            doc.state.module_script_results.clear();
             doc.state.current_script = None;
             doc.base_url = None;
             doc.parser_active = true;
@@ -354,9 +361,11 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
                 // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
                 crate::js::ParserScriptMode::Blocking => {
                     world.borrow().doc_mut().state.pending_blocking_script = Some(node);
-                    world
-                        .borrow_mut()
-                        .queue_prepared_script(node, false, script);
+                    world.borrow_mut().queue_prepared_script(
+                        node,
+                        crate::js::world::ScriptRunMode::WhenReady,
+                        script,
+                    );
                     false
                 }
                 // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
@@ -366,17 +375,23 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
                         let mut doc = world_ref.doc_mut();
                         doc.state.deferred_parser_scripts.push(node);
                         doc.state
-                            .deferred_classic_scripts
-                            .insert(node, crate::js::world::DeferredClassicScript::Pending);
+                            .classic_script_results
+                            .insert(node, crate::js::world::ClassicScriptResult::Pending);
                     }
-                    world.borrow_mut().queue_prepared_script(node, true, script);
+                    world.borrow_mut().queue_prepared_script(
+                        node,
+                        crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing,
+                        script,
+                    );
                     true
                 }
                 // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
                 crate::js::ParserScriptMode::AsSoonAsPossible => {
-                    world
-                        .borrow_mut()
-                        .queue_prepared_script(node, false, script);
+                    world.borrow_mut().queue_prepared_script(
+                        node,
+                        crate::js::world::ScriptRunMode::WhenReady,
+                        script,
+                    );
                     true
                 }
             }

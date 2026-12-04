@@ -339,10 +339,10 @@ impl Document {
             }
             RealmRequest::Script {
                 element,
-                deferred,
+                run,
                 prepared,
             } => {
-                self.queue_dynamic_script(element, deferred, prepared);
+                self.queue_dynamic_script(element, run, prepared);
             }
             RealmRequest::DeclarativeRefresh(value) => {
                 self.start_declarative_refresh(&value);
@@ -451,46 +451,62 @@ impl Document {
     }
 
     // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
-    fn reject_script(&mut self, element: NodeId, deferred: bool) {
-        if deferred {
-            self.world
-                .borrow()
-                .doc_mut()
-                .state
-                .deferred_classic_scripts
-                .insert(element, crate::js::world::DeferredClassicScript::Failed);
-        } else {
-            self.tasks
-                .push(TaskSource::DomManipulation, Task::NodeError(element));
+    fn reject_script(&mut self, element: NodeId, run: crate::js::world::ScriptRunMode) {
+        match run {
+            crate::js::world::ScriptRunMode::WhenDocumentFinishedParsing => {
+                self.world
+                    .borrow()
+                    .doc_mut()
+                    .state
+                    .classic_script_results
+                    .insert(element, crate::js::world::ClassicScriptResult::Failed);
+            }
+            crate::js::world::ScriptRunMode::InOrder => {
+                self.settle_in_order_script(element, crate::js::world::ClassicScriptResult::Failed);
+            }
+            crate::js::world::ScriptRunMode::WhenReady => {
+                self.tasks
+                    .push(TaskSource::DomManipulation, Task::NodeError(element));
+            }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
+    fn settle_in_order_script(
+        &mut self,
+        element: NodeId,
+        result: crate::js::world::ClassicScriptResult,
+    ) {
+        {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            if !doc.state.in_order_scripts.contains(&element) {
+                doc.state.in_order_scripts.push(element);
+            }
+            doc.state.classic_script_results.insert(element, result);
+        }
+        self.run_in_order_scripts();
     }
 
     pub(super) fn queue_dynamic_script(
         &mut self,
         element: NodeId,
-        deferred: bool,
+        run: crate::js::world::ScriptRunMode,
         prepared: Option<crate::js::Script>,
     ) {
         // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
         if self.world.borrow().doc().sandbox.scripts_disabled() {
-            if deferred {
-                self.reject_script(element, true);
-            }
             return;
         }
         let script = prepared.or_else(|| crate::js::script_at(&self.world.borrow(), element));
         let Some(script) = script else {
-            if deferred {
-                self.reject_script(element, true);
-            }
+            self.reject_script(element, run);
             return;
         };
         let Some(started) = self.world.borrow().with_document(element, |parsed| {
             parsed.document.script_already_started(element.node)
         }) else {
-            if deferred {
-                self.reject_script(element, true);
-            }
+            self.reject_script(element, run);
             return;
         };
         if started {
@@ -504,21 +520,32 @@ impl Document {
             return;
         }
         if let crate::js::Script::Module(source) = script {
-            // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-type-module
-            match self.run_module_body(element, source) {
-                None => self
-                    .tasks
-                    .push(TaskSource::DomManipulation, Task::NodeError(element)),
-                Some(result) => {
-                    if result.is_err() {
-                        self.record_event(RendererEvent::ScriptFailed);
+            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script — a module script's fetch never blocks the parser or the event loop.
+            match source {
+                crate::js::ScriptElementSource::Inline { .. } => {
+                    match self.run_module_body(element, source) {
+                        None => self
+                            .tasks
+                            .push(TaskSource::DomManipulation, Task::NodeError(element)),
+                        Some(result) => {
+                            if result.is_err() {
+                                self.record_event(RendererEvent::ScriptFailed);
+                                self.tasks
+                                    .push(TaskSource::DomManipulation, Task::NodeError(element));
+                            } else {
+                                self.tasks
+                                    .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                            }
+                            self.adopt_js_work();
+                        }
+                    }
+                }
+                crate::js::ScriptElementSource::Src(src) => {
+                    let base = self.url.clone();
+                    if !self.start_module_script(element, &src, &base, false) {
                         self.tasks
                             .push(TaskSource::DomManipulation, Task::NodeError(element));
-                    } else {
-                        self.tasks
-                            .push(TaskSource::DomManipulation, Task::NodeLoad(element));
                     }
-                    self.adopt_js_work();
                 }
             }
             return;
@@ -526,8 +553,16 @@ impl Document {
         let crate::js::Script::Classic(crate::js::ScriptElementSource::Src(src)) = script else {
             return;
         };
+        if run == crate::js::world::ScriptRunMode::InOrder {
+            let world = self.world.borrow();
+            let mut doc = world.doc_mut();
+            doc.state.in_order_scripts.push(element);
+            doc.state
+                .classic_script_results
+                .insert(element, crate::js::world::ClassicScriptResult::Pending);
+        }
         let Ok(url) = self.resolve_dial_url(&src) else {
-            self.reject_script(element, deferred);
+            self.reject_script(element, run);
             return;
         };
         let violations = self.script_url_violations(&url, element);
@@ -535,12 +570,12 @@ impl Document {
             self.fire_csp_violations(element, &violations);
         }
         if crate::csp::blocks(&violations) {
-            self.reject_script(element, deferred);
+            self.reject_script(element, run);
             return;
         }
         let options = self.world.borrow().subresource_options(element);
         let mut dial = QueuedDial::new(
-            DialContext::ClassicScript { element, deferred },
+            DialContext::ClassicScript { element, run },
             crate::protocol::RequestPolicy::ClassicScript {
                 crossorigin: crate::protocol::cross_origin(options.crossorigin),
             },

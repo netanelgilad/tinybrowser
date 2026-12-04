@@ -2282,7 +2282,8 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         Kind::External | Kind::Module => {
             // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
             let world = world(ctx)?;
-            world.borrow_mut().queue_script(id, false);
+            let run = crate::js::dynamic_script_run_mode(&world.borrow(), id);
+            world.borrow_mut().queue_script(id, run);
             return Ok(());
         }
     };

@@ -219,6 +219,7 @@ fn delays_load(context: DialContext) -> bool {
             ..
         } => false,
         DialContext::ClassicScript { .. }
+        | DialContext::ModuleScript { .. }
         | DialContext::FrameLoad { .. }
         | DialContext::BlitzResource { .. } => true,
     }

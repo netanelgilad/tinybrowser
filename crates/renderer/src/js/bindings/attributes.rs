@@ -2039,7 +2039,8 @@ fn navigate_from_attribute_change(
 ) -> Result<()> {
     let world = world(ctx)?;
     if !is_iframe {
-        world.borrow_mut().queue_script(element, false);
+        let run = crate::js::dynamic_script_run_mode(&world.borrow(), element);
+        world.borrow_mut().queue_script(element, run);
         return Ok(());
     }
     if let Some(markup) = srcdoc {

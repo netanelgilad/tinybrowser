@@ -1298,7 +1298,7 @@ pub(crate) enum RealmRequest {
     AbortFetch(super::AbortFetchRequest),
     Script {
         element: NodeId,
-        deferred: bool,
+        run: ScriptRunMode,
         // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the parser decided the script kind and source before later scripts could mutate the element.
         prepared: Option<super::Script>,
     },
@@ -1415,25 +1415,40 @@ pub(crate) struct DocumentState {
     pub(crate) throw_on_dynamic_markup_insertion: usize,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-opens-during-unload-counter
     pub(crate) ignore_opens_during_unload: usize,
-    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter
-    pub(crate) ignore_destructive_writes: usize,
+    // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#ignore-destructive-writes-counter — keyed by document so a script in one document cannot suppress writes to another.
+    pub(crate) ignore_destructive_writes: HashMap<u32, usize>,
     // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#active-parser-was-aborted
     pub(crate) active_parser_aborted: bool,
     // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
     pub(crate) pending_blocking_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     pub(crate) deferred_parser_scripts: Vec<NodeId>,
-    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a deferred classic script's fetch settles before the document ends.
-    pub(crate) deferred_classic_scripts: HashMap<NodeId, DeferredClassicScript>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
+    pub(crate) in_order_scripts: Vec<NodeId>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element — a script's result while its execution is deferred.
+    pub(crate) classic_script_results: HashMap<NodeId, ClassicScriptResult>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script — a module script's fetched source while its execution is deferred.
+    pub(crate) module_script_results: HashMap<NodeId, ClassicScriptResult>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.
     pub(crate) parser_end_pending: HashSet<u32>,
 }
 
 // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
-pub(crate) enum DeferredClassicScript {
+pub(crate) enum ClassicScriptResult {
     Pending,
     Ready { source: String, filename: String },
     Failed,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptRunMode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+    WhenReady,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-in-order-as-soon-as-possible
+    InOrder,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    WhenDocumentFinishedParsing,
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
@@ -1492,11 +1507,13 @@ impl DocumentState {
         self.script_nesting_level = 0;
         self.throw_on_dynamic_markup_insertion = 0;
         self.ignore_opens_during_unload = 0;
-        self.ignore_destructive_writes = 0;
+        self.ignore_destructive_writes.clear();
         self.active_parser_aborted = false;
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();
-        self.deferred_classic_scripts.clear();
+        self.in_order_scripts.clear();
+        self.classic_script_results.clear();
+        self.module_script_results.clear();
         self.parser_end_pending.clear();
     }
 
@@ -1519,8 +1536,13 @@ impl DocumentState {
             .retain(|node, _| node.document != document);
         self.dialog_previously_focused
             .retain(|node, _| node.document != document);
-        self.deferred_classic_scripts
+        self.ignore_destructive_writes.remove(&document);
+        self.classic_script_results
             .retain(|node, _| node.document != document);
+        self.module_script_results
+            .retain(|node, _| node.document != document);
+        self.in_order_scripts
+            .retain(|node| node.document != document);
         self.form_past_names
             .borrow_mut()
             .retain(|node, _| node.document != document);
@@ -2990,10 +3012,10 @@ impl World {
         }
     }
 
-    pub(crate) fn queue_script(&mut self, element: NodeId, deferred: bool) {
+    pub(crate) fn queue_script(&mut self, element: NodeId, run: ScriptRunMode) {
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
-            deferred,
+            run,
             prepared: None,
         });
     }
@@ -3002,12 +3024,12 @@ impl World {
     pub(crate) fn queue_prepared_script(
         &mut self,
         element: NodeId,
-        deferred: bool,
+        run: ScriptRunMode,
         script: super::Script,
     ) {
         self.outbox.borrow_mut().push_back(RealmRequest::Script {
             element,
-            deferred,
+            run,
             prepared: Some(script),
         });
     }

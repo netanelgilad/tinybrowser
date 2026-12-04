@@ -366,7 +366,7 @@ fn module_request_blocked(
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostgetimportmetaproperties
-fn declare_module<'js>(
+pub(super) fn declare_module<'js>(
     ctx: &Ctx<'js>,
     name: &str,
     source: impl Into<Vec<u8>>,
