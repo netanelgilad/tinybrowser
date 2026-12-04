@@ -3900,6 +3900,7 @@ impl Document {
 
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     fn run_parser_deferred_scripts(&mut self) {
+        self.running_scripts += 1;
         let scripts =
             std::mem::take(&mut self.world.borrow().doc_mut().state.deferred_parser_scripts);
         for element in scripts {
@@ -3927,6 +3928,7 @@ impl Document {
                 }
             }
         }
+        self.running_scripts -= 1;
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
