@@ -2039,7 +2039,7 @@ fn navigate_from_attribute_change(
 ) -> Result<()> {
     let world = world(ctx)?;
     if !is_iframe {
-        world.borrow_mut().queue_script(element);
+        world.borrow_mut().queue_script(element, false);
         return Ok(());
     }
     if let Some(markup) = srcdoc {

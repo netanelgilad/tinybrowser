@@ -1434,7 +1434,7 @@ impl Worker {
                     },
                 );
             }
-            RealmRequest::Script(_)
+            RealmRequest::Script { .. }
             | RealmRequest::HistoryPush { .. }
             | RealmRequest::HistoryTraverse { .. }
             | RealmRequest::FragmentNavigation { .. }

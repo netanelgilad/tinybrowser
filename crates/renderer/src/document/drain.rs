@@ -337,7 +337,13 @@ impl Document {
             RealmRequest::AbortFetch(request) => {
                 self.dials.cancel_fetch(request.realm, request.js_id);
             }
-            RealmRequest::Script(element) => self.queue_dynamic_script(element),
+            RealmRequest::Script {
+                element,
+                deferred,
+                prepared,
+            } => {
+                self.queue_dynamic_script(element, deferred, prepared);
+            }
             RealmRequest::DeclarativeRefresh(value) => {
                 self.start_declarative_refresh(&value);
             }
@@ -444,17 +450,47 @@ impl Document {
         }));
     }
 
-    pub(super) fn queue_dynamic_script(&mut self, element: NodeId) {
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+    fn reject_script(&mut self, element: NodeId, deferred: bool) {
+        if deferred {
+            self.world
+                .borrow()
+                .doc_mut()
+                .state
+                .deferred_classic_scripts
+                .insert(element, crate::js::world::DeferredClassicScript::Failed);
+        } else {
+            self.tasks
+                .push(TaskSource::DomManipulation, Task::NodeError(element));
+        }
+    }
+
+    pub(super) fn queue_dynamic_script(
+        &mut self,
+        element: NodeId,
+        deferred: bool,
+        prepared: Option<crate::js::Script>,
+    ) {
         // https://html.spec.whatwg.org/multipage/browsers.html#sandboxed-scripts-browsing-context-flag
         if self.world.borrow().doc().sandbox.scripts_disabled() {
+            if deferred {
+                self.reject_script(element, true);
+            }
             return;
         }
-        let Some(script) = crate::js::script_at(&self.world.borrow(), element) else {
+        let script = prepared.or_else(|| crate::js::script_at(&self.world.borrow(), element));
+        let Some(script) = script else {
+            if deferred {
+                self.reject_script(element, true);
+            }
             return;
         };
         let Some(started) = self.world.borrow().with_document(element, |parsed| {
             parsed.document.script_already_started(element.node)
         }) else {
+            if deferred {
+                self.reject_script(element, true);
+            }
             return;
         };
         if started {
@@ -491,8 +527,7 @@ impl Document {
             return;
         };
         let Ok(url) = self.resolve_dial_url(&src) else {
-            self.tasks
-                .push(TaskSource::DomManipulation, Task::NodeError(element));
+            self.reject_script(element, deferred);
             return;
         };
         let violations = self.script_url_violations(&url, element);
@@ -500,13 +535,12 @@ impl Document {
             self.fire_csp_violations(element, &violations);
         }
         if crate::csp::blocks(&violations) {
-            self.tasks
-                .push(TaskSource::DomManipulation, Task::NodeError(element));
+            self.reject_script(element, deferred);
             return;
         }
         let options = self.world.borrow().subresource_options(element);
         let mut dial = QueuedDial::new(
-            DialContext::ClassicScript { element },
+            DialContext::ClassicScript { element, deferred },
             crate::protocol::RequestPolicy::ClassicScript {
                 crossorigin: crate::protocol::cross_origin(options.crossorigin),
             },

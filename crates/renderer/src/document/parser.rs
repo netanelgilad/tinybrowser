@@ -156,6 +156,7 @@ pub(crate) fn open(world: &Rc<RefCell<World>>, document: u32) -> Result<(), Writ
             doc.state.pending_inline_script = None;
             doc.state.pending_blocking_script = None;
             doc.state.deferred_parser_scripts.clear();
+            doc.state.deferred_classic_scripts.clear();
             doc.state.current_script = None;
             doc.base_url = None;
             doc.parser_active = true;
@@ -332,8 +333,11 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
     };
     // https://html.spec.whatwg.org/multipage/scripting.html#parser-inserted
     world.borrow_mut().mark_parser_inserted(node);
-    match kind {
-        Some(Script::Classic(ScriptElementSource::Inline { .. })) => {
+    let Some(script) = kind else {
+        return true;
+    };
+    match script {
+        Script::Classic(ScriptElementSource::Inline { .. }) => {
             let Some(realm_context) = world.borrow().realm_context.clone() else {
                 world.borrow().doc_mut().state.pending_inline_script = Some((document, node.node));
                 return false;
@@ -344,14 +348,41 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
             });
             true
         }
-        Some(Script::Classic(ScriptElementSource::Src(_))) => {
-            // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
-            world.borrow().doc_mut().state.pending_blocking_script = Some(node);
-            world.borrow_mut().queue_script(node);
-            false
+        script @ Script::Classic(ScriptElementSource::Src(_)) => {
+            let mode = crate::js::parser_script_mode(&world.borrow(), node);
+            match mode {
+                // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+                crate::js::ParserScriptMode::Blocking => {
+                    world.borrow().doc_mut().state.pending_blocking_script = Some(node);
+                    world
+                        .borrow_mut()
+                        .queue_prepared_script(node, false, script);
+                    false
+                }
+                // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+                crate::js::ParserScriptMode::Deferred => {
+                    {
+                        let world_ref = world.borrow();
+                        let mut doc = world_ref.doc_mut();
+                        doc.state.deferred_parser_scripts.push(node);
+                        doc.state
+                            .deferred_classic_scripts
+                            .insert(node, crate::js::world::DeferredClassicScript::Pending);
+                    }
+                    world.borrow_mut().queue_prepared_script(node, true, script);
+                    true
+                }
+                // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+                crate::js::ParserScriptMode::AsSoonAsPossible => {
+                    world
+                        .borrow_mut()
+                        .queue_prepared_script(node, false, script);
+                    true
+                }
+            }
         }
         // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
-        Some(Script::Module(_) | Script::ImportMap(_)) => {
+        Script::Module(_) | Script::ImportMap(_) => {
             world
                 .borrow()
                 .doc_mut()
@@ -360,7 +391,6 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
                 .push(node);
             true
         }
-        None => true,
     }
 }
 

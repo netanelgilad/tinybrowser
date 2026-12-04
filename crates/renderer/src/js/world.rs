@@ -1296,7 +1296,12 @@ pub(crate) enum RealmRequest {
     ClearTimer(super::ClearTimeoutRequest),
     Fetch(Box<super::JsFetchRequest>),
     AbortFetch(super::AbortFetchRequest),
-    Script(NodeId),
+    Script {
+        element: NodeId,
+        deferred: bool,
+        // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element — the parser decided the script kind and source before later scripts could mutate the element.
+        prepared: Option<super::Script>,
+    },
     HistoryPush {
         url: String,
         state: String,
@@ -1418,8 +1423,17 @@ pub(crate) struct DocumentState {
     pub(crate) pending_blocking_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
     pub(crate) deferred_parser_scripts: Vec<NodeId>,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing — a deferred classic script's fetch settles before the document ends.
+    pub(crate) deferred_classic_scripts: HashMap<NodeId, DeferredClassicScript>,
     // https://html.spec.whatwg.org/multipage/parsing.html#the-end — `document.close()` finished the tokenizer; the document still owes the end steps.
     pub(crate) parser_end_pending: HashSet<u32>,
+}
+
+// https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-element
+pub(crate) enum DeferredClassicScript {
+    Pending,
+    Ready { source: String, filename: String },
+    Failed,
 }
 
 // https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#the-constraint-validation-api
@@ -1482,6 +1496,7 @@ impl DocumentState {
         self.active_parser_aborted = false;
         self.pending_blocking_script = None;
         self.deferred_parser_scripts.clear();
+        self.deferred_classic_scripts.clear();
         self.parser_end_pending.clear();
     }
 
@@ -1503,6 +1518,8 @@ impl DocumentState {
         self.dialog_return_values
             .retain(|node, _| node.document != document);
         self.dialog_previously_focused
+            .retain(|node, _| node.document != document);
+        self.deferred_classic_scripts
             .retain(|node, _| node.document != document);
         self.form_past_names
             .borrow_mut()
@@ -2973,10 +2990,26 @@ impl World {
         }
     }
 
-    pub(crate) fn queue_script(&mut self, element: NodeId) {
-        self.outbox
-            .borrow_mut()
-            .push_back(RealmRequest::Script(element));
+    pub(crate) fn queue_script(&mut self, element: NodeId, deferred: bool) {
+        self.outbox.borrow_mut().push_back(RealmRequest::Script {
+            element,
+            deferred,
+            prepared: None,
+        });
+    }
+
+    // https://html.spec.whatwg.org/multipage/scripting.html#prepare-the-script-element
+    pub(crate) fn queue_prepared_script(
+        &mut self,
+        element: NodeId,
+        deferred: bool,
+        script: super::Script,
+    ) {
+        self.outbox.borrow_mut().push_back(RealmRequest::Script {
+            element,
+            deferred,
+            prepared: Some(script),
+        });
     }
 
     pub(crate) fn queue_declarative_refresh(&mut self, value: String) {

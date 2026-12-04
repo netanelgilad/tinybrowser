@@ -9,6 +9,59 @@ use crate::protocol::{
     MessagingHost, NetworkHost, StorageChange, StorageError, StorageHost, StorageKind,
 };
 
+// https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+#[derive(Default)]
+pub(crate) struct HeldScripts {
+    bodies: HashMap<String, Vec<u8>>,
+    pending: Mutex<Vec<(DialRequest, crate::protocol::DialCompletion)>>,
+}
+
+impl HeldScripts {
+    pub(crate) fn new(bodies: &[(&str, &str)]) -> Self {
+        Self {
+            bodies: bodies
+                .iter()
+                .map(|(url, body)| ((*url).to_owned(), body.as_bytes().to_vec()))
+                .collect(),
+            pending: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn request_urls(&self) -> Vec<String> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(request, _)| request.url.to_string())
+            .collect()
+    }
+
+    pub(crate) fn release(&self) {
+        let pending =
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        for (request, completion) in pending {
+            let body = self
+                .bodies
+                .get(request.url.as_str())
+                .cloned()
+                .unwrap_or_default();
+            completion(Ok(crate::protocol::DialOutcome {
+                status: 200,
+                status_text: "OK".to_owned(),
+                final_url: request.url,
+                content_type: Some("text/javascript".to_owned()),
+                headers: vec![("content-type".to_owned(), "text/javascript".to_owned())],
+                body: crate::protocol::ResponseBody::Bytes(body),
+                response_type: net::cors::ResponseType::Basic,
+                crossed_origin: false,
+                redirect_count: 0,
+                cookies_stored: false,
+                referrer: None,
+            }));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NullServices {
     storage: Mutex<HashMap<(StorageKind, crate::protocol::StorageKey, String), String>>,
@@ -16,12 +69,20 @@ pub(crate) struct NullServices {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
     local_window: Mutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    held_scripts: Option<Arc<HeldScripts>>,
 }
 
 impl NullServices {
     pub(crate) fn hanging_dial(started: Arc<AtomicBool>, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             hanging_dial: Some((started, cancelled)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn holding_scripts(held: Arc<HeldScripts>) -> Self {
+        Self {
+            held_scripts: Some(held),
             ..Self::default()
         }
     }
@@ -45,7 +106,14 @@ impl NullServices {
 }
 
 impl NetworkHost for NullServices {
-    fn start_dial(&self, _request: DialRequest, completion: DialCompletion) -> DialCancellation {
+    fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
+        if let Some(held) = &self.held_scripts {
+            held.pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((request, completion));
+            return Box::new(|| {});
+        }
         if let Some((started, cancelled)) = &self.hanging_dial {
             started.store(true, Ordering::Release);
             let cancelled = Arc::clone(cancelled);

@@ -2889,6 +2889,33 @@ impl Drop for JsRealm {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async
+// https://html.spec.whatwg.org/multipage/scripting.html#attr-script-defer
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParserScriptMode {
+    // https://html.spec.whatwg.org/multipage/scripting.html#pending-parsing-blocking-script
+    Blocking,
+    // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
+    Deferred,
+    // https://html.spec.whatwg.org/multipage/scripting.html#set-of-scripts-that-will-execute-as-soon-as-possible
+    AsSoonAsPossible,
+}
+
+pub(crate) fn parser_script_mode(world: &World, id: crate::dom::tree::NodeId) -> ParserScriptMode {
+    let Some(parsed) = world.document(id) else {
+        return ParserScriptMode::Blocking;
+    };
+    let base = &parsed.document.base;
+    // https://html.spec.whatwg.org/multipage/scripting.html#attr-script-async — async wins over defer.
+    if crate::dom::tree::attr(base, id.node, "async").is_some() {
+        ParserScriptMode::AsSoonAsPossible
+    } else if crate::dom::tree::attr(base, id.node, "defer").is_some() {
+        ParserScriptMode::Deferred
+    } else {
+        ParserScriptMode::Blocking
+    }
+}
+
 pub(crate) fn script_at(world: &World, id: crate::dom::tree::NodeId) -> Option<Script> {
     let parsed = world.document(id)?;
     let base = &parsed.document.base;
