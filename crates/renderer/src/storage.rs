@@ -1,5 +1,6 @@
 use crate::protocol::{FrameId, StorageKey, StorageKind};
 
+// https://html.spec.whatwg.org/multipage/webstorage.html#dom-storageevent-initstorageevent
 #[derive(Clone, Debug)]
 pub struct PendingStorageEvent {
     // https://html.spec.whatwg.org/multipage/webstorage.html#concept-storage-broadcast
