@@ -206,7 +206,6 @@ jobs:
           github-cache-mode: objects
           isolate-objects-cache: true
           clean-target-before-export: true
-          save-on-workflow-dispatch: true
       - name: Route cargo through mbx
         # The objects payload carries mbx's compiler results, including the
         # in-tree core/std this workspace builds with build-std. Only a cargo
@@ -318,7 +317,6 @@ jobs:
         with:
           version: "2.0.0"
           cache-generation: playwright
-          save-on-workflow-dispatch: true
       - name: Build tinybrowser
         run: cargo build --profile wpt -p tinybrowser
       - uses: actions/setup-node@v4
@@ -416,7 +414,6 @@ jobs:
         with:
           version: "2.0.0"
           cache-generation: wpt-build-${{ matrix.name }}
-          save-on-workflow-dispatch: true
       - name: Build
         run: |
           cargo build --profile wpt --locked -p "${{ matrix.package }}"
