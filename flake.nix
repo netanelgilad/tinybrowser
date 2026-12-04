@@ -36,6 +36,12 @@
       # (unwind tables off) and `.cargo/config.toml`'s in-tree std both need a
       # nightly toolchain with `rust-src`.
       runtimeLibs = pkgs.lib.makeLibraryPath [
+        # mbx 2.0 links aws-lc's unversioned libcrypto.so, and the OpenSSL
+        # below also ships an unversioned libcrypto.so. aws-lc must come
+        # first, or the loader hands mbx OpenSSL's library and it aborts with
+        # a missing EVP_aead symbol. openssl-sys binaries ask for the
+        # versioned SONAME and still load OpenSSL.
+        pkgs.aws-lc
         pkgs.openssl
         pkgs.stdenv.cc.cc
       ];
@@ -45,7 +51,8 @@
       # mise rust=1 shims must not shadow the overlay toolchain.
       # Build outputs are mbx's: it keeps a managed target directory per
       # checkout under /mnt/ssd/mbx and a `target` symlink here, collected
-      # under a disk budget. Do not set CARGO_TARGET_DIR; that turns managed
+      # under a disk budget, and 2.0 also sweeps unused build units from every
+      # target it builds into. Do not set CARGO_TARGET_DIR; that turns managed
       # targets off. mbx's cargo wrapper must come before the nix toolchain's
       # cargo so plain `cargo` builds through the shared cache.
       shellHook = ''
