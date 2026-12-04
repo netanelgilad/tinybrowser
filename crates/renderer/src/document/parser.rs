@@ -350,6 +350,47 @@ fn prepare(world: &Rc<RefCell<World>>, document: u32, node: blitz_traits::node_i
             world.borrow_mut().queue_script(node);
             false
         }
+        // https://html.spec.whatwg.org/multipage/webappapis.html#parse-an-import-map-string
+        Some(Script::ImportMap(ScriptElementSource::Inline { source, .. })) => {
+            let (violations, base) = {
+                let world_ref = world.borrow();
+                let doc = world_ref.doc();
+                let slot = doc.state.nonce_slots.get(&node).map(String::as_str);
+                let (nonce, nonceable) = world_ref.document(node).map_or_else(
+                    || (String::new(), false),
+                    |parsed| crate::csp::element_nonce(&parsed.document.base, node.node, slot),
+                );
+                let mut violations = doc.policy.csp.check_inline(
+                    &doc.document_url,
+                    &crate::csp::InlineScript {
+                        source: &source,
+                        nonce: &nonce,
+                        nonceable,
+                        parser_inserted: true,
+                        kind: crate::csp::InlineKind::Script,
+                    },
+                );
+                for violation in &mut violations {
+                    violation.element = Some(node.to_raw());
+                }
+                let base = doc
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| doc.document_url.clone());
+                (violations, base)
+            };
+            if !violations.is_empty() {
+                world
+                    .borrow_mut()
+                    .queue_csp_violations(Some(node), violations.clone());
+            }
+            if !crate::csp::blocks(&violations)
+                && let Ok(map) = crate::js::modules::ImportMap::parse(&source, &base)
+            {
+                world.borrow().doc_mut().import_map.merge(map);
+            }
+            true
+        }
         // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
         Some(Script::Module(_) | Script::ImportMap(_)) => {
             world

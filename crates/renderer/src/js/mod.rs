@@ -212,6 +212,13 @@ impl fmt::Display for JsError {
 
 impl std::error::Error for JsError {}
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+pub(crate) enum ModuleEvalError {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+    Link,
+    Runtime,
+}
+
 // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
 pub(crate) enum WorkerScriptError {
     Parse,
@@ -508,6 +515,18 @@ impl SharedJsRuntime {
     }
 }
 
+// https://w3c.github.io/webappsec-csp/#effective-directive-for-a-request
+fn module_destination(attributes: Option<&Value<'_>>) -> crate::csp::Destination {
+    let module_type = attributes
+        .and_then(Value::as_object)
+        .and_then(|attributes| attributes.get::<_, Option<String>>("type").ok().flatten());
+    match module_type.as_deref() {
+        Some("css") => crate::csp::Destination::StyleSheet,
+        Some("json" | "text") => crate::csp::Destination::Connect,
+        _ => crate::csp::Destination::Script,
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#hostloadimportedmodule
 fn dynamic_import<'js>(
     ctx: Ctx<'js>,
@@ -559,12 +578,8 @@ fn dynamic_import<'js>(
         }
         return;
     }
-    let credentials = script.map_or(net::cors::CredentialsMode::SameOrigin, |element| {
-        let world = world.borrow();
-        crate::protocol::cross_origin_credentials(crate::protocol::cross_origin(
-            world.subresource_options(element).crossorigin,
-        ))
-    });
+    let options = world.borrow().script_fetch_options(script, basename);
+    let destination = module_destination(attributes.as_ref());
     let realm = world.borrow().realm_id();
     let token = Persistent::save(&ctx, token);
     world
@@ -576,7 +591,10 @@ fn dynamic_import<'js>(
             specifier: specifier.to_owned(),
             base_url,
             url,
-            credentials,
+            credentials: options.credentials,
+            nonce: options.nonce,
+            referrer_policy: options.referrer_policy,
+            destination,
         });
 }
 
@@ -724,6 +742,7 @@ impl JsRealm {
         source: &str,
         base_line: u32,
         filename: &str,
+        report_filename: &str,
     ) -> Result<(), JsError> {
         self.enter_script_url(filename, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
@@ -734,7 +753,7 @@ impl JsRealm {
                     match ctx.eval_with_options::<Value, _>(source, options) {
                         Ok(_) => Ok(()),
                         Err(error) => {
-                            report_script_error(&ctx, &error, base_line, filename);
+                            report_script_error(&ctx, &error, base_line, report_filename);
                             Err(JsError::from(error))
                         }
                     }
@@ -819,14 +838,20 @@ impl JsRealm {
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-    pub(crate) fn eval_cached_module(&self, name: &str) -> Result<(), JsError> {
+    pub(crate) fn eval_cached_module(&self, name: &str) -> Result<(), ModuleEvalError> {
+        let mut outcome: Result<(), modules::ModuleEvalFailure> = Ok(());
         self.enter_script_url(name, || {
             self.with_budget(None, MicrotaskCheckpoint::Perform, || {
                 self.context.with(|ctx| {
-                    modules::eval_cached(&ctx, name)?;
+                    outcome = modules::eval_cached(&ctx, name);
                     Ok(())
                 })
             })
+        })
+        .map_err(|_| ModuleEvalError::Runtime)?;
+        outcome.map_err(|failure| match failure {
+            modules::ModuleEvalFailure::Link => ModuleEvalError::Link,
+            modules::ModuleEvalFailure::Runtime => ModuleEvalError::Runtime,
         })
     }
 
@@ -2204,43 +2229,52 @@ impl JsRealm {
         bridge::object(ctx)?.set(
             "__tbTimerEval",
             Func::from(
-                move |ctx: Ctx<'_>, code: String, base: String| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'_>,
+                      code: String,
+                      base: String,
+                      credentials: String,
+                      nonce: String,
+                      referrer_policy: String|
+                      -> rquickjs::Result<()> {
+                    let timer = crate::js::world::ScriptFetchOptions {
+                        credentials: net::cors::CredentialsMode::from_idl(&credentials)
+                            .unwrap_or_default(),
+                        nonce,
+                        referrer_policy: <net::ReferrerPolicy as enumerated::Enumerated>::parse(
+                            &referrer_policy,
+                        ),
+                    };
+                    let eval_name = format!("{base}#timer-script");
                     let previous = {
                         let world = eval_world.borrow();
                         let mut doc = world.doc_mut();
-                        let previous = doc.state.current_script_url.take();
+                        let previous_url = doc.state.current_script_url.take();
                         doc.state.current_script_url = Url::parse(&base).ok();
+                        doc.state
+                            .classic_script_options
+                            .insert(eval_name.clone(), timer.clone());
+                        let previous_timer = doc.state.timer_script.replace(timer);
                         world.timer_string.set(true);
-                        previous
+                        (previous_url, previous_timer)
                     };
-                    let mut options = rquickjs::context::EvalOptions::default();
-                    options.strict = false;
-                    options.filename = Some(base);
+                    let mut eval_options = rquickjs::context::EvalOptions::default();
+                    eval_options.strict = false;
+                    eval_options.filename = Some(eval_name);
                     let result = ctx
-                        .eval_with_options::<Value, _>(code.as_str(), options)
+                        .eval_with_options::<Value, _>(code.as_str(), eval_options)
                         .map(|_| ());
                     let world = eval_world.borrow();
-                    world.doc_mut().state.current_script_url = previous;
+                    {
+                        let mut doc = world.doc_mut();
+                        doc.state.current_script_url = previous.0;
+                        doc.state.timer_script = previous.1;
+                    }
                     world.timer_string.set(false);
                     result
                 },
             ),
         )?;
-        // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-        let script_base = world.clone();
-        bridge::object(ctx)?.set(
-            "__tbCurrentScriptBase",
-            Func::from(move || -> String {
-                let script_base = script_base.borrow();
-                let doc = script_base.doc();
-                doc.state
-                    .current_script_url
-                    .clone()
-                    .or_else(|| doc.base_url.clone())
-                    .unwrap_or_else(|| doc.document_url.clone())
-                    .to_string()
-            }),
-        )?;
+        Self::install_script_fetch_options_host(ctx, world)?;
         // https://w3c.github.io/webappsec-csp/#should-request-be-blocked-by-content-security-policy
         bridge::object(ctx)?.set(
             "__tbCspAllowsConnect",
@@ -2272,6 +2306,38 @@ impl JsRealm {
                         .push_back(RealmRequest::CspViolation(target, violations));
                 }
                 !blocked
+            }),
+        )?;
+        Ok(())
+    }
+
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+    fn install_script_fetch_options_host(
+        ctx: &Ctx<'_>,
+        world: &Rc<RefCell<World>>,
+    ) -> Result<(), JsError> {
+        let script_options = world.clone();
+        bridge::object(ctx)?.set(
+            "__tbCurrentScriptFetchOptions",
+            Func::from(move || -> Vec<String> {
+                let world = script_options.borrow();
+                let doc = world.doc();
+                let script = doc.state.module_fetch_root.or(doc.state.current_script);
+                let options = world.script_fetch_options(script, "");
+                let base = doc
+                    .state
+                    .current_script_url
+                    .clone()
+                    .or_else(|| doc.base_url.clone())
+                    .unwrap_or_else(|| doc.document_url.clone());
+                vec![
+                    base.to_string(),
+                    options.credentials.as_keyword().to_owned(),
+                    options.nonce,
+                    options.referrer_policy.map_or_else(String::new, |policy| {
+                        enumerated::Enumerated::keyword(policy).to_owned()
+                    }),
+                ]
             }),
         )?;
         Ok(())

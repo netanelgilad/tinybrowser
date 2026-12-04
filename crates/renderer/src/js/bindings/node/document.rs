@@ -2231,6 +2231,19 @@ fn document_is_xml(world: &Rc<RefCell<World>>, document: u32) -> bool {
         .is_some_and(|parsed| parsed.xml_document)
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+fn record_script_fetch_options(ctx: &Ctx<'_>, id: NodeId, name: &str) -> Result<()> {
+    let world = world(ctx)?;
+    let options = world.borrow().script_fetch_options(Some(id), name);
+    world
+        .borrow()
+        .doc_mut()
+        .state
+        .classic_script_options
+        .insert(name.to_owned(), options);
+    Ok(())
+}
+
 // https://html.spec.whatwg.org/multipage/webappapis.html#prepare-the-script-element
 pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
     enum Kind {
@@ -2313,18 +2326,20 @@ pub(crate) fn prepare_classic_script(ctx: &Ctx<'_>, id: NodeId) -> Result<()> {
         doc.state.current_script = Some(id);
         previous
     };
-    let mut options = EvalOptions::default();
-    options.strict = false;
-    let filename = world_for_node(ctx, id)?
+    let document_url = world_for_node(ctx, id)?
         .borrow()
         .doc()
         .document_url
-        .as_str()
-        .to_owned();
-    options.filename = Some(filename.clone());
+        .to_string();
+    // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+    let eval_name = format!("{document_url}#inline-script-{id:?}");
+    record_script_fetch_options(ctx, id, &eval_name)?;
+    let mut options = EvalOptions::default();
+    options.strict = false;
+    options.filename = Some(eval_name);
     if let Err(error) = ctx.eval_with_options::<Value, _>(source, options) {
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
-        crate::js::report_script_error(ctx, &error, base_line, &filename);
+        crate::js::report_script_error(ctx, &error, base_line, &document_url);
     }
     {
         let world = world(ctx)?;

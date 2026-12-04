@@ -1297,6 +1297,9 @@ pub(crate) struct DynamicImportRequest {
     pub(crate) base_url: url::Url,
     pub(crate) url: url::Url,
     pub(crate) credentials: net::cors::CredentialsMode,
+    pub(crate) nonce: String,
+    pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+    pub(crate) destination: crate::csp::Destination,
 }
 
 pub(crate) enum RealmRequest {
@@ -1361,6 +1364,14 @@ pub(crate) struct ElementReferenceCache {
     pub(crate) object: Persistent<Value<'static>>,
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+#[derive(Clone, Default)]
+pub(crate) struct ScriptFetchOptions {
+    pub(crate) credentials: net::cors::CredentialsMode,
+    pub(crate) nonce: String,
+    pub(crate) referrer_policy: Option<net::ReferrerPolicy>,
+}
+
 #[derive(Default)]
 pub(crate) struct DocumentState {
     pub(crate) applied_csp_metas: HashSet<NodeId>,
@@ -1380,6 +1391,10 @@ pub(crate) struct DocumentState {
     pub current_script: Option<NodeId>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
     pub(crate) module_fetch_root: Option<NodeId>,
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
+    pub(crate) timer_script: Option<ScriptFetchOptions>,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+    pub(crate) classic_script_options: HashMap<String, ScriptFetchOptions>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#module-map
     pub(crate) module_map: crate::js::modules::ModuleMap,
     // https://tc39.es/ecma262/#sec-hostresolveimportedmodule
@@ -1476,6 +1491,8 @@ impl DocumentState {
         self.module_fetch_root = None;
         self.module_map.clear();
         self.current_script_url = None;
+        self.timer_script = None;
+        self.classic_script_options.clear();
         self.module_client_origin = None;
         self.module_credentials = None;
         self.declaring_module = false;
@@ -1991,6 +2008,55 @@ impl World {
             referrer_policy: crate::dom::tree::attr(base, element.node, "referrerpolicy")
                 .and_then(blitz_traits::net::ReferrerPolicy::parse),
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#nonce-attributes
+    pub(crate) fn element_nonce(&self, element: NodeId) -> String {
+        let slot = self.doc.borrow().state.nonce_slots.get(&element).cloned();
+        self.document(element).map_or_else(String::new, |parsed| {
+            crate::csp::element_nonce(&parsed.document.base, element.node, slot.as_deref()).0
+        })
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+    pub(crate) fn script_fetch_options(
+        &self,
+        script: Option<NodeId>,
+        name: &str,
+    ) -> ScriptFetchOptions {
+        let doc = self.doc();
+        if let Some(element) = script {
+            let options = self.subresource_options(element);
+            return ScriptFetchOptions {
+                credentials: crate::protocol::cross_origin_credentials(
+                    crate::protocol::cross_origin(options.crossorigin),
+                ),
+                nonce: self.element_nonce(element),
+                referrer_policy: options
+                    .referrer_policy
+                    .map(crate::protocol::referrer_policy),
+            };
+        }
+        if let Some(timer) = doc.state.timer_script.clone() {
+            return ScriptFetchOptions {
+                credentials: timer.credentials,
+                nonce: timer.nonce,
+                referrer_policy: timer.referrer_policy,
+            };
+        }
+        if let Some(options) = doc.state.classic_script_options.get(name) {
+            return options.clone();
+        }
+        if let Ok(url) = Url::parse(name)
+            && let Some(module) = doc.state.module_map.get(&url)
+        {
+            return ScriptFetchOptions {
+                credentials: module.credentials,
+                nonce: module.nonce.clone(),
+                referrer_policy: Some(module.referrer_policy),
+            };
+        }
+        ScriptFetchOptions::default()
     }
 
     pub(crate) fn store(&self) -> Ref<'_, DocumentStore> {

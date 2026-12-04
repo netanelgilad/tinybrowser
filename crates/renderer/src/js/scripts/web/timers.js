@@ -16,13 +16,13 @@ globalThis.clearTimeout = function(id) {
 const __tbTimer = (handler, ms, args, repeat) => {
   var delay = Math.max(0, Number(ms) | 0);
   var callback;
-  var stringBase = null;
+  var stringOptions = null;
   if (typeof handler === 'function') {
     callback = handler;
   } else {
     callback = String(handler);
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-    stringBase = host.__tbCurrentScriptBase();
+    stringOptions = host.__tbCurrentScriptFetchOptions();
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
     if (!host.__tbCspAllowsEval(callback)) {
       return 0;
@@ -44,7 +44,10 @@ const __tbTimer = (handler, ms, args, repeat) => {
         __tbApply(callback, globalThis, args);
       } else {
         // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
-        host.__tbTimerEval(callback, stringBase);
+        host.__tbTimerEval(
+          callback, stringOptions[0], stringOptions[1],
+          stringOptions[2], stringOptions[3],
+        );
       }
     } finally {
       try {

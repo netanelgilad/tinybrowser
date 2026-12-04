@@ -33,6 +33,10 @@ pub(crate) struct FetchedModule {
     pub(crate) base_url: Url,
     // https://html.spec.whatwg.org/multipage/webappapis.html#concept-script-referrer-policy
     pub(crate) referrer_policy: net::ReferrerPolicy,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+    pub(crate) credentials: net::cors::CredentialsMode,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+    pub(crate) nonce: String,
     // https://tc39.es/ecma262/#sec-source-text-module-record
     pub(crate) requests: Option<Vec<Url>>,
 }
@@ -71,6 +75,11 @@ impl ImportMap {
         self.scopes.clear();
         self.integrity.clear();
         self.resolved_module_set.clear();
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#resolve-a-module-integrity-metadata
+    pub(crate) fn integrity(&self, url: &Url) -> Option<String> {
+        self.integrity.get(url.as_str()).cloned()
     }
 
     // https://html.spec.whatwg.org/multipage/webappapis.html#parse-an-import-map-string
@@ -402,12 +411,21 @@ pub(crate) fn resolve_module_reference(
         .or_else(|| world.doc().state.current_script_url.clone())
         .or_else(|| world.doc().base_url.clone())
         .unwrap_or_else(|| world.doc().document_url.clone());
-    let base = world
-        .doc()
-        .state
-        .module_map
-        .get(&base)
-        .map_or(base, |module| module.base_url.clone());
+    let base = {
+        let doc = world.doc();
+        if let Some(module) = doc.state.module_map.get(&base) {
+            module.base_url.clone()
+        } else {
+            // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+            let mut base = base;
+            if base.fragment().is_some_and(|fragment| {
+                fragment.contains("inline-script-") || fragment.contains("timer-script")
+            }) {
+                base.set_fragment(None);
+            }
+            base
+        }
+    };
     resolve_module_specifier(world, &base, specifier)
         .ok()
         .map(|url| (base, url))
@@ -457,6 +475,7 @@ fn module_request_blocked(
     origin: &url::Origin,
     csp: &crate::csp::List,
     destination: crate::csp::Destination,
+    nonce: &str,
 ) -> Result<()> {
     let Ok(url) = url::Url::parse(name) else {
         return Ok(());
@@ -464,7 +483,17 @@ fn module_request_blocked(
     let violations = {
         let world = world_rc.borrow();
         let doc = world.doc();
-        csp.check_request(origin, &doc.document_url, &url, destination, None)
+        csp.check_request(
+            origin,
+            &doc.document_url,
+            &url,
+            destination,
+            Some(crate::csp::ScriptRequest {
+                nonce,
+                parser_inserted: false,
+                integrity: "",
+            }),
+        )
     };
     if violations.is_empty() {
         return Ok(());
@@ -593,11 +622,22 @@ pub(super) fn declare_cached<'js>(
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
-pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> Result<()> {
-    let (module, _) = declare_cached(ctx, name)?;
-    let (_, promise) = module.eval()?;
-    promise.finish::<()>()?;
-    Ok(())
+pub(super) enum ModuleEvalFailure {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+    Link,
+    Runtime,
+}
+
+pub(super) fn eval_cached(ctx: &Ctx<'_>, name: &str) -> std::result::Result<(), ModuleEvalFailure> {
+    let (module, _) = declare_cached(ctx, name).map_err(|_| ModuleEvalFailure::Link)?;
+    let (_, promise) = module.eval().map_err(|_| ModuleEvalFailure::Link)?;
+    if promise.finish::<()>().is_ok() {
+        return Ok(());
+    }
+    // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-module-script
+    let caught = ctx.catch();
+    super::bindings::report_exception_value(ctx, caught, 0, name);
+    Err(ModuleEvalFailure::Runtime)
 }
 
 #[derive(Clone)]
@@ -607,6 +647,7 @@ pub(crate) struct ModuleFetchInputs {
     pub(crate) referrer_policy: net::ReferrerPolicy,
     pub(crate) request_policy: crate::protocol::RequestPolicy,
     pub(crate) csp: crate::csp::List,
+    pub(crate) nonce: String,
     pub(crate) destination: crate::csp::Destination,
     pub(crate) partition_key: Option<String>,
     pub(crate) credentials: net::cors::CredentialsMode,
@@ -668,11 +709,9 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
     let partition_key = world.partition_key();
     let doc = world.doc();
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
-    let options = doc
-        .state
-        .module_fetch_root
-        .or(doc.state.current_script)
-        .map_or_default(|element| world.subresource_options(element));
+    let script = doc.state.module_fetch_root.or(doc.state.current_script);
+    let script_options = world.script_fetch_options(script, name);
+    let nonce = script_options.nonce.clone();
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
     let worker_root = doc.state.module_client_origin.is_some() && name == doc.document_url.as_str();
     let initiator = doc
@@ -681,11 +720,10 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         .clone()
         .unwrap_or_else(|| doc.origin.clone());
     // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
-    let credentials = doc.state.module_credentials.unwrap_or_else(|| {
-        crate::protocol::cross_origin_credentials(crate::protocol::cross_origin(
-            options.crossorigin,
-        ))
-    });
+    let credentials = doc
+        .state
+        .module_credentials
+        .unwrap_or(script_options.credentials);
     let policy = if worker_root {
         // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
         crate::protocol::RequestPolicy::ModuleWorkerScript { credentials }
@@ -723,9 +761,8 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
             )
         } else {
             (
-                options
+                script_options
                     .referrer_policy
-                    .map(crate::protocol::referrer_policy)
                     .or(doc.policy.referrer_policy)
                     .unwrap_or_default(),
                 // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-a-single-module-script
@@ -751,6 +788,7 @@ pub(crate) fn module_fetch_inputs(world: &crate::js::World, name: &str) -> Modul
         referrer_policy,
         request_policy: policy,
         csp,
+        nonce,
         destination,
         partition_key,
         credentials,
@@ -845,6 +883,7 @@ fn load_module_dialing<'js>(ctx: &Ctx<'js>, name: &str) -> Result<Module<'js, De
         &inputs.initiator,
         &inputs.csp,
         inputs.destination,
+        &inputs.nonce,
     )?;
 
     let request = inputs.root_request(&url);
@@ -970,5 +1009,37 @@ mod tests {
             map.resolve("extra", &base).expect("merged").as_str(),
             "https://example.test/extra.js"
         );
+    }
+
+    #[test]
+    fn import_map_integrity_ignores_bare_keys_and_keys_by_resolved_url() {
+        let base = Url::parse("https://example.test/dir/page.html").expect("base");
+        let map = ImportMap::parse(
+            r#"{
+              "imports": {
+                "bare": "./real.js"
+              },
+              "integrity": {
+                "bare": "sha384-bare",
+                "./specifier.js": "sha384-specifier",
+                "./real.js": "sha384-real",
+                "resources/x.js": "sha384-bare-looking"
+              }
+            }"#,
+            &base,
+        )
+        .expect("parse");
+
+        let real = Url::parse("https://example.test/dir/real.js").expect("real");
+        assert_eq!(map.integrity(&real).as_deref(), Some("sha384-real"));
+        let specifier = Url::parse("https://example.test/dir/specifier.js").expect("specifier");
+        assert_eq!(
+            map.integrity(&specifier).as_deref(),
+            Some("sha384-specifier")
+        );
+        let bare_url = Url::parse("https://example.test/dir/bare").expect("bare");
+        assert_eq!(map.integrity(&bare_url), None);
+        let bare_looking = Url::parse("https://example.test/dir/resources/x.js").expect("x");
+        assert_eq!(map.integrity(&bare_looking), None);
     }
 }

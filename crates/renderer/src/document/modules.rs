@@ -106,6 +106,8 @@ impl Document {
         } = root
         {
             let referrer_policy = inputs.referrer_policy;
+            let credentials = inputs.credentials;
+            let nonce = inputs.nonce.clone();
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
             doc.state.module_map.insert(
@@ -114,6 +116,8 @@ impl Document {
                     source: source.into_bytes(),
                     base_url,
                     referrer_policy,
+                    credentials,
+                    nonce,
                     requests: None,
                 },
             );
@@ -322,7 +326,11 @@ impl Document {
                     &doc.document_url,
                     url,
                     inputs.destination,
-                    None,
+                    Some(crate::csp::ScriptRequest {
+                        nonce: &inputs.nonce,
+                        parser_inserted: false,
+                        integrity: "",
+                    }),
                 )
             };
             if !violations.is_empty()
@@ -339,6 +347,10 @@ impl Document {
         } else {
             inputs.child_request(url, referrer, referrer_policy)
         };
+        let integrity = {
+            let world = self.world.borrow();
+            world.doc().import_map.integrity(url)
+        };
         let dial = QueuedDial {
             context: DialContext::ModuleScript {
                 job: id,
@@ -347,7 +359,7 @@ impl Document {
             req: request,
             started: Instant::now(),
             ancestors: Vec::new(),
-            integrity: None,
+            integrity,
         };
         self.queue_dial(dial);
         self.module_fetches
@@ -362,13 +374,17 @@ impl Document {
     }
 
     fn load_immediate_module(&mut self, id: ModuleJobId, url: &Url) -> Result<(), ()> {
-        let referrer_policy = self
-            .module_fetches
-            .jobs
-            .get(&id)
-            .map_or(net::ReferrerPolicy::default(), |job| {
-                job.inputs.referrer_policy
-            });
+        let Some((referrer_policy, credentials, nonce)) =
+            self.module_fetches.jobs.get(&id).map(|job| {
+                (
+                    job.inputs.referrer_policy,
+                    job.inputs.credentials,
+                    job.inputs.nonce.clone(),
+                )
+            })
+        else {
+            return Err(());
+        };
         let source = {
             let world = self.world.borrow();
             match url.scheme() {
@@ -393,6 +409,8 @@ impl Document {
                 source,
                 base_url: url.clone(),
                 referrer_policy,
+                credentials,
+                nonce,
                 requests: None,
             },
         );
@@ -423,6 +441,7 @@ impl Document {
         id: ModuleJobId,
         request_url: &Url,
         outcome: DialOutcome,
+        integrity: Option<&str>,
     ) {
         let Some(jobs) = self.module_fetches.flights.remove(request_url) else {
             return;
@@ -430,41 +449,44 @@ impl Document {
         if !jobs.contains(&id) {
             return;
         }
+        let Some((element, destination, credentials, nonce, fallback_referrer_policy)) =
+            self.module_fetches.jobs.get(&id).map(|job| {
+                (
+                    job.element,
+                    job.inputs.destination,
+                    job.inputs.credentials,
+                    job.inputs.nonce.clone(),
+                    job.inputs.referrer_policy,
+                )
+            })
+        else {
+            return;
+        };
         let blocked = outcome.final_url != *request_url
-            && self.response_url_blocked(
-                &outcome.final_url,
-                request_url,
-                crate::csp::Destination::Script,
-                self.module_fetches
-                    .jobs
-                    .get(&id)
-                    .and_then(|job| job.element),
-            );
+            && self.response_url_blocked(&outcome.final_url, request_url, destination, element);
         let ResponseBody::Bytes(source) = outcome.body else {
             self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
             return;
         };
+        // https://www.w3.org/TR/SRI/#verify-integrity
+        let integrity_ok =
+            integrity.is_none_or(|metadata| crate::csp::integrity_verifies(metadata, &source));
         if blocked
             || !(200..300).contains(&outcome.status)
             || !crate::js::javascript_module_mime(outcome.content_type.as_deref())
+            || !integrity_ok
         {
             self.fail_module_jobs(&jobs, DynamicImportError::Fetch);
             return;
         }
-        let referrer_policy =
-            self.module_fetches
-                .jobs
-                .get(&id)
-                .map_or(net::ReferrerPolicy::default(), |job| {
-                    net::ReferrerPolicy::from_header(
-                        outcome
-                            .headers
-                            .iter()
-                            .filter(|(header, _)| header.eq_ignore_ascii_case("referrer-policy"))
-                            .map(|(_, value)| value.as_str()),
-                    )
-                    .unwrap_or(job.inputs.referrer_policy)
-                });
+        let referrer_policy = net::ReferrerPolicy::from_header(
+            outcome
+                .headers
+                .iter()
+                .filter(|(header, _)| header.eq_ignore_ascii_case("referrer-policy"))
+                .map(|(_, value)| value.as_str()),
+        )
+        .unwrap_or(fallback_referrer_policy);
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
@@ -474,6 +496,8 @@ impl Document {
                     source,
                     base_url: outcome.final_url.clone(),
                     referrer_policy,
+                    credentials,
+                    nonce,
                     requests: None,
                 },
             );
@@ -542,20 +566,33 @@ impl Document {
                     self.record_event(crate::protocol::RendererEvent::ScriptFailed);
                     self.tasks
                         .push(TaskSource::DomManipulation, Task::NodeError(element));
-                } else {
-                    match self.eval_module_script(element, &job.name) {
-                        Err(_) => {
-                            self.record_event(crate::protocol::RendererEvent::ScriptFailed);
-                            self.tasks
-                                .push(TaskSource::DomManipulation, Task::NodeError(element));
-                        }
-                        Ok(()) => {
+                    return;
+                }
+                let external = self.module_script_from_external_file(element);
+                match self.eval_module_script(element, &job.name) {
+                    // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+                    Err(crate::js::ModuleEvalError::Link) => {
+                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
+                        self.tasks
+                            .push(TaskSource::DomManipulation, Task::NodeError(element));
+                    }
+                    Err(crate::js::ModuleEvalError::Runtime) => {
+                        self.record_event(crate::protocol::RendererEvent::ScriptFailed);
+                        // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                        if external {
                             self.tasks
                                 .push(TaskSource::DomManipulation, Task::NodeLoad(element));
                         }
                     }
-                    self.adopt_js_work();
+                    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                    Ok(()) => {
+                        if external {
+                            self.tasks
+                                .push(TaskSource::DomManipulation, Task::NodeLoad(element));
+                        }
+                    }
                 }
+                self.adopt_js_work();
             }
             ModuleContinuation::Import {
                 realm,
@@ -594,7 +631,8 @@ impl Document {
     }
 
     fn maybe_finish_document_end(&mut self) {
-        if self.world.borrow().doc().parser_active
+        if self.pending_document_end
+            || self.world.borrow().doc().parser_active
             || self.running_scripts > 0
             || self.has_waiting_deferred_modules()
         {
@@ -603,8 +641,10 @@ impl Document {
         if self.world.borrow().main_ready_state() != crate::ReadyState::Loading {
             return;
         }
-        self.fire_document_end();
-        let _ = self.check_load();
+        // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+        self.pending_document_end = true;
+        self.tasks
+            .push(TaskSource::DomManipulation, Task::DocumentEnd);
     }
 
     pub(super) fn start_dynamic_import(&mut self, request: world::DynamicImportRequest) {
@@ -616,15 +656,26 @@ impl Document {
             base_url,
             url,
             credentials,
+            nonce,
+            referrer_policy,
+            destination,
         } = request;
         let inputs = {
             let world = self.world.borrow();
             let mut inputs = module_fetch_inputs(&world, url.as_str());
             inputs.referrer = base_url.clone();
             inputs.credentials = credentials;
+            inputs.request_policy = crate::protocol::RequestPolicy::ModuleScript { credentials };
+            inputs.nonce = nonce;
+            inputs.destination = destination;
+            if let Some(policy) = referrer_policy {
+                inputs.referrer_policy = policy;
+            }
             if let Some(module) = world.doc().state.module_map.get(&base_url) {
                 inputs.referrer = module.base_url.clone();
-                inputs.referrer_policy = module.referrer_policy;
+                if referrer_policy.is_none() {
+                    inputs.referrer_policy = module.referrer_policy;
+                }
             }
             inputs
         };

@@ -150,6 +150,8 @@ enum Task {
     AnimationEvents,
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
     RejectionTasks(crate::task_queue::RealmId),
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    DocumentEnd,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-global-task
@@ -560,6 +562,8 @@ pub(crate) struct Document {
     // https://html.spec.whatwg.org/multipage/document-sequences.html#document-tree-child-navigable
     new_frames: Rc<RefCell<Vec<CreatedFrame>>>,
     load_fired: bool,
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-end
+    pending_document_end: bool,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
     loading_stopped: bool,
     refresh: RefreshState,
@@ -801,6 +805,7 @@ impl Document {
             history_updates: Vec::new(),
             new_frames,
             load_fired: false,
+            pending_document_end: false,
             loading_stopped: false,
             refresh: RefreshState::default(),
             event_seq: Rc::clone(&runtime.event_seq),
@@ -2388,6 +2393,7 @@ impl Document {
             return;
         }
         self.load_fired = false;
+        self.pending_document_end = false;
         self.loading_stopped = false;
         self.load_delay = LoadDelay::default();
         self.stream_guard = Some(self.load_delay.guard());
@@ -2445,6 +2451,7 @@ impl Document {
             shared.detach_child_frames(self.frame);
         }
         self.load_fired = false;
+        self.pending_document_end = false;
         self.loading_stopped = false;
         if let Some(id) = self.refresh.reset() {
             self.timers.remove(id);
@@ -2503,6 +2510,31 @@ impl Document {
         base_line: u32,
         filename: &str,
     ) {
+        let inline = element.is_some_and(|element| {
+            matches!(
+                crate::js::script_at(&self.world.borrow(), element),
+                Some(crate::js::Script::Classic(
+                    crate::js::ScriptElementSource::Inline { .. }
+                ))
+            )
+        });
+        // https://html.spec.whatwg.org/multipage/webappapis.html#script-fetch-options
+        let eval_name = match element {
+            Some(element) if inline => format!("{filename}#inline-script-{element:?}"),
+            _ => filename.to_owned(),
+        };
+        if let Some(element) = element {
+            let options = self
+                .world
+                .borrow()
+                .script_fetch_options(Some(element), &eval_name);
+            self.world
+                .borrow()
+                .doc_mut()
+                .state
+                .classic_script_options
+                .insert(eval_name.clone(), options);
+        }
         // https://html.spec.whatwg.org/multipage/webappapis.html#run-a-classic-script
         let previous = self.world.borrow().doc().state.current_script;
         {
@@ -2515,7 +2547,7 @@ impl Document {
             self.world.borrow().doc_mut().state.script_nesting_level -= 1;
             return;
         }
-        self.fire_js(|js| js.eval_classic_script(source, base_line, filename));
+        self.fire_js(|js| js.eval_classic_script(source, base_line, &eval_name, filename));
         {
             let world = self.world.borrow();
             let mut doc = world.doc_mut();
@@ -3395,7 +3427,7 @@ impl Document {
                 self.finish_js_fetch_dial(id, realm, redirected, &req.url, outcome);
             }
             DialContext::ModuleScript { job, .. } => {
-                self.finish_module_fetch(job, &req.url, outcome);
+                self.finish_module_fetch(job, &req.url, outcome, integrity.as_deref());
             }
             DialContext::ClassicScript { element } => {
                 self.record_event(RendererEvent::Fetch {
@@ -3940,6 +3972,16 @@ impl Document {
                 .unwrap_or(false)
     }
 
+    // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+    fn module_script_from_external_file(&self, element: crate::dom::tree::NodeId) -> bool {
+        matches!(
+            crate::js::script_at(&self.world.borrow(), element),
+            Some(crate::js::Script::Module(
+                crate::js::ScriptElementSource::Src(_)
+            ))
+        )
+    }
+
     pub(in crate::document) fn with_module_root<R>(
         &mut self,
         element: Option<crate::dom::tree::NodeId>,
@@ -4050,18 +4092,38 @@ impl Document {
                 ),
                 DeferredModule::Failed(element) => {
                     self.record_event(RendererEvent::ScriptFailed);
-                    self.tasks.push(
-                        crate::task_queue::TaskSource::DomManipulation,
-                        crate::document::Task::NodeError(element),
-                    );
+                    if self.element_in_document(element) {
+                        self.tasks.push(
+                            crate::task_queue::TaskSource::DomManipulation,
+                            crate::document::Task::NodeError(element),
+                        );
+                    }
                     self.adopt_js_work();
                 }
                 DeferredModule::Ready { element, name } => {
                     if self.element_in_document(element) {
+                        let external = self.module_script_from_external_file(element);
                         match self.eval_module_script(element, &name) {
-                            Err(_) => self.record_event(RendererEvent::ScriptFailed),
+                            // https://html.spec.whatwg.org/multipage/webappapis.html#fetch-the-descendants-of-and-link-a-module-script
+                            Err(crate::js::ModuleEvalError::Link) => {
+                                self.record_event(RendererEvent::ScriptFailed);
+                                self.tasks.push(
+                                    crate::task_queue::TaskSource::DomManipulation,
+                                    crate::document::Task::NodeError(element),
+                                );
+                            }
+                            Err(crate::js::ModuleEvalError::Runtime) => {
+                                self.record_event(RendererEvent::ScriptFailed);
+                                // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
+                                if external {
+                                    self.fire_js(|js| js.fire_node_load(element));
+                                }
+                            }
+                            // https://html.spec.whatwg.org/multipage/scripting.html#execute-the-script-block
                             Ok(()) => {
-                                self.fire_js(|js| js.fire_node_load(element));
+                                if external {
+                                    self.fire_js(|js| js.fire_node_load(element));
+                                }
                             }
                         }
                         self.adopt_js_work();

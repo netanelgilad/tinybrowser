@@ -225,6 +225,11 @@ impl Document {
                     self.fail_dial(fail);
                 }
             }
+            Task::DocumentEnd => {
+                self.pending_document_end = false;
+                self.fire_document_end();
+                let _ = self.check_load();
+            }
             Task::WindowMessage(message) => self.deliver_window_message(&message),
             Task::StorageEvent(event) => self.deliver_storage_event(&event),
             Task::RemoteMessage(message) => self.deliver_remote_message(&message),
@@ -638,7 +643,7 @@ impl Document {
         &mut self,
         element: crate::dom::tree::NodeId,
         name: &Url,
-    ) -> Result<(), crate::js::JsError> {
+    ) -> Result<(), crate::js::ModuleEvalError> {
         self.with_module_root(Some(element), |this| {
             this.js
                 .as_ref()
