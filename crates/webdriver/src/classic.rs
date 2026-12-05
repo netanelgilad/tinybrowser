@@ -1037,6 +1037,7 @@ fn script_error(err: &TabError) -> (u16, Value) {
         | TabError::InvalidUrl { .. }
         | TabError::UnknownFrame { .. }
         | TabError::UnknownHistoryEntry { .. }
+        | TabError::HistoryImport { .. }
         | TabError::ResourceLimit { .. }
         | TabError::Render { .. }
         | TabError::Dom { .. } => error(500, "javascript error", &err.to_string()),

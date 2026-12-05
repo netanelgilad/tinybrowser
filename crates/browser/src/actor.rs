@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::pending;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::wire::{Command as RendererCommand, Reply};
@@ -18,7 +19,9 @@ use crate::browser::{TabNames, TabRegistry};
 use crate::context::{PartitionServices, UserContextId};
 use crate::exchange::{self, RequestId, ServerInput};
 use crate::frames::FrameInfo;
-use crate::history::{Commit, EntryId, HistorySnapshot, HistoryStep, SessionHistory};
+use crate::history::{
+    Commit, EntryId, HistorySnapshot, HistoryStep, ImportedHistoryEntry, SessionHistory,
+};
 use crate::manager::RendererProcessManager;
 use crate::network::{NavBody, NavOutcome, TabNetworkHandle, dial_failure};
 use crate::site::Site;
@@ -148,6 +151,16 @@ struct GotoRequest {
 enum Command {
     LoadHtml {
         html: String,
+        reply: ReplySender<()>,
+    },
+    LoadHtmlAt {
+        url: Url,
+        html: String,
+        reply: ReplySender<()>,
+    },
+    ImportHistory {
+        entries: Vec<ImportedHistoryEntry>,
+        current_index: usize,
         reply: ReplySender<()>,
     },
     Goto {
@@ -312,6 +325,7 @@ pub struct TabHandle {
     id: TabId,
     user_context: UserContextId,
     client: TabClient,
+    closed: Arc<AtomicBool>,
 }
 
 pub struct ExecuteScriptOptions<'a> {
@@ -340,6 +354,24 @@ impl TabHandle {
     pub async fn load_html(&self, html: &str) -> Result<(), TabError> {
         self.ask(|reply| Command::LoadHtml {
             html: html.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn load_html_at(&self, url: Url, html: String) -> Result<(), TabError> {
+        self.ask(|reply| Command::LoadHtmlAt { url, html, reply })
+            .await
+    }
+
+    pub async fn import_history(
+        &self,
+        entries: Vec<ImportedHistoryEntry>,
+        current_index: usize,
+    ) -> Result<(), TabError> {
+        self.ask(|reply| Command::ImportHistory {
+            entries,
+            current_index,
             reply,
         })
         .await
@@ -435,11 +467,17 @@ impl TabHandle {
     }
 
     pub async fn content_size(&self) -> Result<(f32, f32), TabError> {
-        self.ask(|reply| Command::ContentSize {
-            frame: FrameId::MAIN,
-            reply,
-        })
-        .await
+        self.content_size_in(FrameId::MAIN).await
+    }
+
+    pub async fn content_size_in(&self, frame: FrameId) -> Result<(f32, f32), TabError> {
+        self.ask(|reply| Command::ContentSize { frame, reply })
+            .await
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.client.is_closed()
     }
 
     pub async fn dom(&self, request: renderer::DomRequest) -> Result<renderer::DomReply, TabError> {
@@ -673,10 +711,12 @@ impl TabTask {
     ) -> Self {
         let (client, server) = exchange::local(COMMAND_CAPACITY);
         let subscribers = client.subscriber_probe();
+        let closed = Arc::new(AtomicBool::new(false));
         let handle = TabHandle {
             id,
             user_context: tab.user_context.clone(),
             client,
+            closed: Arc::clone(&closed),
         };
         let tab = Tab::new(
             id,
@@ -691,7 +731,7 @@ impl TabTask {
             tab,
         );
         let (deliveries, delivery_rx) = mpsc::channel(DELIVERY_CAPACITY);
-        let join = rt::spawn(coordinator_loop(server, tab, delivery_rx));
+        let join = rt::spawn(coordinator_loop(server, tab, delivery_rx, closed));
         Self {
             handle,
             deliveries,
@@ -708,6 +748,7 @@ impl TabTask {
                 id,
                 user_context: UserContextId::default_context(),
                 client,
+                closed: Arc::new(AtomicBool::new(false)),
             },
             deliveries,
             join: None,
@@ -730,11 +771,13 @@ impl TabTask {
             join.abort();
             let _result = join.await;
         }
+        self.handle.closed.store(true, Ordering::Release);
     }
 }
 
 impl Drop for TabTask {
     fn drop(&mut self) {
+        self.handle.closed.store(true, Ordering::Release);
         if let Some(join) = self.join.take() {
             join.abort();
         }
@@ -925,6 +968,120 @@ impl Tab {
         self.mount(&site, mount).await?;
         let title = self.document_title().await;
         self.history.set_current_title(title);
+        Ok(())
+    }
+
+    async fn load_html_at(&mut self, url: Url, html: String) -> Result<(), TabError> {
+        let outgoing = self.tabs.document_name(self.id);
+        self.history.sync_current_name(outgoing.as_ref());
+        let name = self.tabs.name(self.id);
+        let mut history = self.history.clone();
+        if history
+            .mount_local(url.clone(), html.clone(), name.clone())
+            .is_none()
+        {
+            return Err(TabError::InvalidUrl {
+                spec: url.to_string(),
+            });
+        }
+        self.tabs
+            .settle_document_name(self.id, outgoing.as_ref(), name);
+        let tab = self.tab_state_at(&url);
+        self.mount_local(Some(history), url, html, tab).await
+    }
+
+    async fn import_history(
+        &mut self,
+        entries: Vec<ImportedHistoryEntry>,
+        current_index: usize,
+    ) -> Result<(), TabError> {
+        let mut history = self.history.clone();
+        let current =
+            history
+                .import(entries, current_index)
+                .map_err(|error| TabError::HistoryImport {
+                    message: error.to_string(),
+                })?;
+        self.cancel_dial();
+        self.nav = None;
+        self.traversal = None;
+        self.navigation_failed = false;
+        self.history = history;
+        let name = self.tabs.name(self.id);
+        self.history.sync_current_name(name.as_ref());
+        self.sync_histories().await;
+        let url =
+            self.history
+                .entry_url(current)
+                .cloned()
+                .ok_or(TabError::UnknownHistoryEntry {
+                    entry: current.get(),
+                })?;
+        if let Some(html) = self.history.entry_local_html(current).map(str::to_owned) {
+            let tab = renderer::TabState {
+                name: self.history.name(current),
+                ..self.current_tab_state()
+            };
+            return self.mount_local(None, url, html, tab).await;
+        }
+        if self.document_url != url {
+            self.goto(url.as_str(), None)?;
+            self.traversal = Some(current);
+        }
+        Ok(())
+    }
+
+    fn local_mount(
+        &self,
+        history: &SessionHistory,
+        url: &Url,
+        html: &str,
+        tab: renderer::TabState,
+    ) -> (Site, Mount) {
+        let site = Site::for_url(url)
+            .or_else(|| self.site.clone())
+            .unwrap_or_else(|| Site::opaque(self.id));
+        let mount = Mount {
+            head: ResponseHead {
+                history: history.renderer_snapshot(),
+                viewport: Some(self.viewport),
+                init_scripts: self.init_scripts.clone(),
+                bindings: self.bindings.clone(),
+                ..ResponseHead::local(
+                    url.clone(),
+                    Some("text/html; charset=utf-8".to_owned()),
+                    None,
+                )
+            },
+            tab,
+            body: html.as_bytes().to_vec(),
+        };
+        (site, mount)
+    }
+
+    async fn mount_local(
+        &mut self,
+        history: Option<SessionHistory>,
+        url: Url,
+        html: String,
+        tab: renderer::TabState,
+    ) -> Result<(), TabError> {
+        self.cancel_dial();
+        self.nav = None;
+        self.traversal = None;
+        self.navigation_failed = false;
+        let (site, mount) = match history.as_ref() {
+            Some(history) => self.local_mount(history, &url, &html, tab),
+            None => self.local_mount(&self.history, &url, &html, tab),
+        };
+        self.mount(&site, mount).await?;
+        if let Some(history) = history {
+            self.history = history;
+        }
+        self.advance_document_url(url);
+        let title = self.document_title().await;
+        self.history.set_current_title(title);
+        self.record_event(TabEvent::Navigated).await;
         Ok(())
     }
 
@@ -1954,6 +2111,8 @@ impl Tab {
                     self.document_url = url;
                     self.record_event(TabEvent::SameDocumentNavigation).await;
                 }
+            } else if let Some(html) = self.history.entry_local_html(entry).map(str::to_owned) {
+                self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
                 if self.goto(url.as_str(), None).is_ok() {
@@ -1989,11 +2148,43 @@ impl Tab {
         Ok(())
     }
 
+    async fn traverse_local(
+        &mut self,
+        entry: EntryId,
+        url: Url,
+        html: String,
+    ) -> Result<(), TabError> {
+        let mut history = self.history.clone();
+        if !history.commit(Commit::Traverse {
+            entry,
+            url: url.clone(),
+        }) {
+            return Err(TabError::UnknownHistoryEntry { entry: entry.get() });
+        }
+        let tab = renderer::TabState {
+            name: history.name(entry),
+            ..self.current_tab_state()
+        };
+        self.mount_local(Some(history), url, html, tab).await
+    }
+
     async fn reload_frame(&mut self, frame: FrameId) -> Result<(), TabError> {
         if frame == FrameId::MAIN {
-            let url = self.document_url.to_string();
-            if self.goto(&url, None).is_ok() {
-                self.traversal = Some(self.history.current_entry());
+            let entry = self.history.current_entry();
+            let url = self
+                .history
+                .entry_url(entry)
+                .cloned()
+                .unwrap_or_else(|| self.document_url.clone());
+            if let Some(html) = self.history.entry_local_html(entry).map(str::to_owned) {
+                let tab = renderer::TabState {
+                    name: self.history.name(entry),
+                    ..self.current_tab_state()
+                };
+                return self.mount_local(None, url, html, tab).await;
+            }
+            if self.goto(url.as_str(), None).is_ok() {
+                self.traversal = Some(entry);
             }
             return Ok(());
         }
@@ -2060,11 +2251,21 @@ enum Wake {
     WaiterDeadline,
 }
 
+struct ClosedFlag(Arc<AtomicBool>);
+
+impl Drop for ClosedFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 async fn coordinator_loop(
     mut server: TabServer,
     mut tab: Tab,
     delivery_rx: mpsc::Receiver<RemoteWindowMessage>,
+    closed: Arc<AtomicBool>,
 ) {
+    let _closed = ClosedFlag(closed);
     let mut waiters = Vec::new();
     let mut delivery_rx = Some(delivery_rx);
     loop {
@@ -2209,6 +2410,8 @@ impl Command {
         match self {
             Command::Shutdown { .. } => false,
             Command::LoadHtml { reply, .. }
+            | Command::LoadHtmlAt { reply, .. }
+            | Command::ImportHistory { reply, .. }
             | Command::Goto { reply, .. }
             | Command::RemoveInitScript { reply, .. }
             | Command::SetViewport { reply, .. }
@@ -2234,6 +2437,14 @@ impl Command {
         let ServeContext { tab, waiters, id } = ctx;
         match self {
             Command::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
+            Command::LoadHtmlAt { url, html, reply } => {
+                answer(reply, tab.load_html_at(url, html).await);
+            }
+            Command::ImportHistory {
+                entries,
+                current_index,
+                reply,
+            } => answer(reply, tab.import_history(entries, current_index).await),
             Command::Goto { request, reply } => {
                 let _result = reply.send(tab.goto(&request.url, request.initiator));
             }
@@ -2357,8 +2568,8 @@ impl InspectionCommand {
                 let _result = reply.send(Ok(tab.tabs.frame_snapshot(tab.id)));
             }
             Self::Reload { reply } => {
-                let url = tab.document_url.to_string();
-                let _result = reply.send(tab.goto(&url, None));
+                let result = tab.reload_frame(FrameId::MAIN).await;
+                let _result = reply.send(result);
             }
             Self::StopLoading { reply } => {
                 tab.cancel_dial();
@@ -2759,4 +2970,18 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TabId, TabTask};
+
+    #[tokio::test]
+    async fn is_closed_tracks_the_tab_lifetime() {
+        let task = TabTask::fixture(TabId::new(1));
+        let handle = task.handle.clone();
+        assert!(!handle.is_closed());
+        drop(task);
+        assert!(handle.is_closed(), "dropping the tab closes every handle");
+    }
 }
