@@ -203,7 +203,9 @@ pub enum HistoryHandling {
     Replace,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct TimerId(u64);
 
 impl TimerId {
@@ -220,7 +222,7 @@ impl TimerId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RendererEvent {
     Browser(BrowserEvent),
     Timer(TimerId),

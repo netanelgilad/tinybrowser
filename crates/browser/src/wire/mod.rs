@@ -5,8 +5,8 @@ use url::Url;
 
 use crate::exchange::{Frame, RequestId};
 use renderer::{
-    BrowserEvent, DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationSource,
-    OpenerPolicy, PostedMessage, RemoteValue, SerializedOrigin, StorageChange, StorageError,
+    DialFailure, DialOutcome, DialRequest, EntryId, FrameId, NavigationSource, OpenerPolicy,
+    PostedMessage, RemoteValue, RendererEvent, SerializedOrigin, StorageChange, StorageError,
     StorageKey, StorageKind, StreamId, TabError, TargetName, WindowId,
 };
 
@@ -35,6 +35,13 @@ pub enum Command {
     Screenshot {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
+    },
+    Render {
+        frame: FrameId,
+        request: renderer::ScreenshotRequest,
+    },
+    DocumentGeneration {
+        frame: FrameId,
     },
     WaitForJs {
         id: u64,
@@ -107,9 +114,34 @@ pub enum Reply {
     Unit(Result<(), TabError>),
     Value(Result<RemoteValue, TabError>),
     Screenshot { result: Result<u32, TabError> },
+    Rgba { result: Result<RgbaSize, TabError> },
+    Generation(Result<u64, TabError>),
     ContentSize(Result<(f32, f32), TabError>),
     DocumentState(Result<renderer::DocumentLoadState, TabError>),
     Dom(Result<Box<renderer::DomReply>, TabError>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RgbaSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl From<renderer::RgbaImage> for RgbaFrame {
+    fn from(image: renderer::RgbaImage) -> Self {
+        Self {
+            width: image.width,
+            height: image.height,
+            pixels: image.data,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,6 +184,9 @@ pub enum HostNotice {
         payload: String,
         source: Option<(RendererAssignmentId, u64)>,
     },
+    RegisterFont {
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,7 +220,7 @@ pub enum RendererNotice {
         assignment: RendererAssignmentId,
         generation: u64,
         frame: FrameId,
-        event: BrowserEvent,
+        event: RendererEvent,
     },
     WaiterSettled {
         assignment: RendererAssignmentId,

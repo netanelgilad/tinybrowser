@@ -260,6 +260,15 @@ impl BrowserHandle {
         &self.prompt_broker
     }
 
+    pub fn register_font(&self, bytes: Vec<u8>) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        self.renderers
+            .get()
+            .ok_or(BrowserError::Stopped)?
+            .register_font(bytes);
+        Ok(())
+    }
+
     #[must_use]
     pub fn open_automation_session(&self) -> AutomationSession {
         let raw = self.next_automation_session.fetch_add(1, Ordering::Relaxed);

@@ -10,13 +10,13 @@ use crate::link::{RendererHandle, ResponseWriter};
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
 use crate::wire::{Command as RendererCommand, RendererAssignmentId, Reply};
-use renderer::{BrowserEvent, FrameId, Mount, TabError};
+use renderer::{FrameId, Mount, RendererEvent, TabError};
 
 const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub(crate) enum RendererWake {
-    Event(u64, FrameId, BrowserEvent),
+    Event(u64, FrameId, RendererEvent),
     WaiterSettled(u64),
 }
 
@@ -58,6 +58,13 @@ impl Assignment {
         self.process.request_bytes(self.id, command).await
     }
 
+    pub(crate) async fn request_rgba(
+        &self,
+        command: RendererCommand,
+    ) -> Result<crate::wire::RgbaFrame, TabError> {
+        self.process.request_rgba(self.id, command).await
+    }
+
     pub(crate) async fn mount(
         &self,
         frame: FrameId,
@@ -92,7 +99,7 @@ impl Assignment {
         &self,
         generation: u64,
         frame: FrameId,
-        event: &BrowserEvent,
+        event: &RendererEvent,
     ) -> bool {
         self.publish(&RendererWake::Event(generation, frame, event.clone()))
     }

@@ -7,6 +7,7 @@ use rt::JoinHandle;
 use tokio::sync::watch;
 
 use crate::exchange::{Receiver, Sender};
+use crate::prompt::PromptHandler;
 use crate::renderer_session::SyncServiceHost;
 use crate::wire::{FromRenderer, ToRenderer};
 
@@ -22,6 +23,11 @@ pub struct RendererLink {
 
 pub trait RendererCarrier: Send + Sync + 'static {
     fn renderer_limit(&self) -> usize;
+
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
+        None
+    }
 
     fn spawn(
         &self,

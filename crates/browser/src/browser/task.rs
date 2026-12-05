@@ -175,6 +175,12 @@ impl TabRegistry {
             .map(|task| task.handle.clone())
     }
 
+    pub(crate) fn emit(&self, id: TabId, event: crate::actor::TabEvent) {
+        if let Some(task) = self.lock().get(&id).and_then(|record| record.task.as_ref()) {
+            task.emit(event);
+        }
+    }
+
     pub(crate) fn opener(&self, id: TabId) -> Option<TabId> {
         self.lock().get(&id).and_then(|record| record.opener)
     }

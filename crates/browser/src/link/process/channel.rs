@@ -7,7 +7,7 @@ use crate::wire::MAX_BODY_CHUNK_BYTES;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTOCOL_VERSION: u8 = 27;
+pub const PROTOCOL_VERSION: u8 = 28;
 
 pub const HEADER_BYTES: usize = 16;
 

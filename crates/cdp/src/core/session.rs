@@ -831,10 +831,19 @@ impl Session {
         match event {
             TabEvent::Navigated
             | TabEvent::SameDocumentNavigation
+            | TabEvent::NavigationStarted { .. }
+            | TabEvent::HistoryUpdated { .. }
+            | TabEvent::HistoryTraversal { .. }
             | TabEvent::DocumentOpened
+            | TabEvent::LoadStopped
             | TabEvent::NavigationFailed(_)
             | TabEvent::FrameDomContentLoaded { .. }
-            | TabEvent::FrameLoad { .. } => {}
+            | TabEvent::FrameLoad { .. }
+            | TabEvent::Timer(_)
+            | TabEvent::Fetch { .. }
+            | TabEvent::FetchFailed
+            | TabEvent::ScriptFailed
+            | TabEvent::WindowOpened(_) => {}
             TabEvent::Load => {
                 self.push_lifecycle_pair(
                     &mut messages,

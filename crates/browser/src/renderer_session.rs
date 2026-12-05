@@ -24,6 +24,7 @@ const MAX_CANCELLED_STREAMS: usize = 256;
 enum Handled {
     Reply(Reply),
     Screenshot(Vec<u8>),
+    Render(renderer::RgbaImage),
 }
 
 pub(crate) struct Pump {
@@ -472,6 +473,7 @@ impl MessagingHost for HostServices {
 
 pub(crate) struct Session {
     group: EngineGroup,
+    fonts: renderer::Fonts,
     engines: HashMap<RendererAssignmentId, Engine>,
     responses: ResponseStreams,
     identity: net::ValidIdentity,
@@ -483,8 +485,10 @@ pub(crate) struct Session {
 
 impl Session {
     pub(crate) fn new(stop: Arc<Stop>, wake: Arc<Notify>, client: Arc<dyn HostClient>) -> Self {
+        let fonts = renderer::Fonts::default();
         Self {
-            group: EngineGroup::new(&renderer::Fonts::default()),
+            group: EngineGroup::new(&fonts),
+            fonts,
             engines: HashMap::new(),
             responses: ResponseStreams::default(),
             identity: net::ValidIdentity::default(),
@@ -578,6 +582,10 @@ impl Session {
                 source,
             })) => {
                 self.queue_broadcast_message(&origin, &name, &payload, source);
+                true
+            }
+            Some(Frame::Notify(HostNotice::RegisterFont { bytes })) => {
+                let _families = self.fonts.register_fallback_font(bytes);
                 true
             }
             Some(Frame::Cancel { id }) => {
@@ -680,6 +688,12 @@ impl Session {
                 Command::Screenshot { .. } => Reply::Screenshot {
                     result: Err(stream_error("unknown assignment")),
                 },
+                Command::Render { .. } => Reply::Rgba {
+                    result: Err(stream_error("unknown assignment")),
+                },
+                Command::DocumentGeneration { .. } => {
+                    Reply::Generation(Err(stream_error("unknown assignment")))
+                }
                 Command::Dom { .. } => Reply::Dom(Err(stream_error("unknown assignment"))),
                 Command::DocumentState { .. } => {
                     Reply::DocumentState(Err(stream_error("unknown assignment")))
@@ -711,7 +725,8 @@ impl Session {
                 id,
                 body: RendererReply { assignment, reply },
             }),
-            Handled::Screenshot(png) => stream_screenshot(out, id, assignment, png),
+            Handled::Screenshot(png) => stream_screenshot(out, id, assignment, &png),
+            Handled::Render(image) => stream_render(out, id, assignment, &image),
         }
     }
 
@@ -1039,6 +1054,13 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
             Ok(png) => Handled::Screenshot(png),
             Err(error) => Handled::Reply(Reply::Screenshot { result: Err(error) }),
         },
+        Command::Render { frame, request } => match engine.render_frame(frame, &request) {
+            Ok(image) => Handled::Render(image),
+            Err(error) => Handled::Reply(Reply::Rgba { result: Err(error) }),
+        },
+        Command::DocumentGeneration { frame } => {
+            Handled::Reply(Reply::Generation(engine.document_generation(frame)))
+        }
         Command::WindowMessage(message) => {
             engine.receive_remote_window_message(message);
             Handled::Reply(Reply::Unit(Ok(())))
@@ -1076,7 +1098,7 @@ fn stream_screenshot(
     out: &mut impl FnMut(FromRenderer) -> bool,
     id: RequestId,
     assignment: RendererAssignmentId,
-    png: Vec<u8>,
+    png: &[u8],
 ) -> bool {
     let Ok(len) = u32::try_from(png.len()) else {
         return out(Frame::Reply {
@@ -1089,19 +1111,8 @@ fn stream_screenshot(
             },
         });
     };
-    if png.len() <= MAX_BODY_CHUNK_BYTES {
-        if !out(Frame::ResponseChunk { id, bytes: png }) {
-            return false;
-        }
-    } else {
-        for chunk in png.chunks(MAX_BODY_CHUNK_BYTES) {
-            if !out(Frame::ResponseChunk {
-                id,
-                bytes: chunk.to_vec(),
-            }) {
-                return false;
-            }
-        }
+    if !stream_payload(out, id, png) {
+        return false;
     }
     out(Frame::Reply {
         id,
@@ -1112,6 +1123,62 @@ fn stream_screenshot(
     })
 }
 
+fn stream_render(
+    out: &mut impl FnMut(FromRenderer) -> bool,
+    id: RequestId,
+    assignment: RendererAssignmentId,
+    image: &renderer::RgbaImage,
+) -> bool {
+    if u32::try_from(image.data.len()).is_err() {
+        return out(Frame::Reply {
+            id,
+            body: RendererReply {
+                assignment,
+                reply: Reply::Rgba {
+                    result: Err(stream_error("rendered frame exceeds the IPC length cap")),
+                },
+            },
+        });
+    }
+    if !stream_payload(out, id, &image.data) {
+        return false;
+    }
+    out(Frame::Reply {
+        id,
+        body: RendererReply {
+            assignment,
+            reply: Reply::Rgba {
+                result: Ok(crate::wire::RgbaSize {
+                    width: image.width,
+                    height: image.height,
+                }),
+            },
+        },
+    })
+}
+
+fn stream_payload(
+    out: &mut impl FnMut(FromRenderer) -> bool,
+    id: RequestId,
+    payload: &[u8],
+) -> bool {
+    if payload.len() <= MAX_BODY_CHUNK_BYTES {
+        return out(Frame::ResponseChunk {
+            id,
+            bytes: payload.to_vec(),
+        });
+    }
+    for chunk in payload.chunks(MAX_BODY_CHUNK_BYTES) {
+        if !out(Frame::ResponseChunk {
+            id,
+            bytes: chunk.to_vec(),
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
 fn publish(
     assignment: RendererAssignmentId,
     generation: u64,
@@ -1119,7 +1186,7 @@ fn publish(
     out: &mut impl FnMut(FromRenderer) -> bool,
 ) -> bool {
     let settled = engine.settle_js_waiters();
-    let Ok(events) = engine.take_browser_events() else {
+    let Ok(events) = engine.take_renderer_events() else {
         return false;
     };
     for (frame, event) in events {

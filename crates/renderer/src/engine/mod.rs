@@ -1275,8 +1275,11 @@ impl Engine {
             .collect())
     }
 
-    pub fn take_browser_events(&mut self) -> Result<Vec<(FrameId, BrowserEvent)>, TabError> {
-        let mut out = std::mem::take(&mut self.pending_events);
+    pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
+        let mut out: Vec<(FrameId, RendererEvent)> = std::mem::take(&mut self.pending_events)
+            .into_iter()
+            .map(|(frame, event)| (frame, RendererEvent::Browser(event)))
+            .collect();
         for (frame, event) in self.take_events()? {
             if frame != FrameId::MAIN
                 && matches!(
@@ -1287,12 +1290,22 @@ impl Engine {
             {
                 self.entry_cache.insert(entry_id, entry);
             }
-            if let Some(event) = event.into_browser() {
-                out.push((frame, event));
-            }
+            out.push((frame, event));
         }
-        out.extend(std::mem::take(&mut self.deferred_events));
+        out.extend(
+            std::mem::take(&mut self.deferred_events)
+                .into_iter()
+                .map(|(frame, event)| (frame, RendererEvent::Browser(event))),
+        );
         Ok(out)
+    }
+
+    pub fn take_browser_events(&mut self) -> Result<Vec<(FrameId, BrowserEvent)>, TabError> {
+        Ok(self
+            .take_renderer_events()?
+            .into_iter()
+            .filter_map(|(frame, event)| event.into_browser().map(|event| (frame, event)))
+            .collect())
     }
 
     pub fn add_js_waiter(

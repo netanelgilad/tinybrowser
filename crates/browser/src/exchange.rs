@@ -669,6 +669,10 @@ impl<OC, OR, ON> Notifier<OC, OR, ON> {
     pub(crate) async fn notify(&self, notice: ON) -> Result<(), Error> {
         self.tx.send(Frame::Notify(notice)).await
     }
+
+    pub(crate) fn try_notify_lossy(&self, notice: ON) -> Result<(), Error> {
+        self.tx.try_send_lossy(Frame::Notify(notice))
+    }
 }
 
 impl<OC, OR, ON, IC, IN> Server<OC, OR, ON, IC, IN> {

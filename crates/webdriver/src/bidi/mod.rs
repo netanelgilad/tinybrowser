@@ -1021,6 +1021,15 @@ async fn forward_nav_tab_event(
         | TabEvent::ExceptionThrown { .. }
         | TabEvent::Binding { .. }
         | TabEvent::NavigationResponded { .. }
+        | TabEvent::NavigationStarted { .. }
+        | TabEvent::HistoryUpdated { .. }
+        | TabEvent::HistoryTraversal { .. }
+        | TabEvent::LoadStopped
+        | TabEvent::Timer(_)
+        | TabEvent::Fetch { .. }
+        | TabEvent::FetchFailed
+        | TabEvent::ScriptFailed
+        | TabEvent::WindowOpened(_)
         | TabEvent::DocumentOpened
         | TabEvent::Crashed => return,
     };
@@ -1099,6 +1108,15 @@ async fn forward_tab_event(
             forward_channel_binding(state, tab_id, &main_ctx, &payload).await;
         }
         TabEvent::NavigationResponded { .. }
+        | TabEvent::NavigationStarted { .. }
+        | TabEvent::HistoryUpdated { .. }
+        | TabEvent::HistoryTraversal { .. }
+        | TabEvent::LoadStopped
+        | TabEvent::Timer(_)
+        | TabEvent::Fetch { .. }
+        | TabEvent::FetchFailed
+        | TabEvent::ScriptFailed
+        | TabEvent::WindowOpened(_)
         | TabEvent::DocumentOpened
         | TabEvent::Crashed
         | TabEvent::Binding { .. } => {}

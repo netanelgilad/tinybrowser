@@ -20,7 +20,7 @@ use crate::wire::{
     HostNotice, MessagingCall, NetworkCall, RendererAssignmentId, RendererCall, RendererNotice,
     RendererReply, Reply, ResponseStart, ServiceCall, ServiceReply, StorageCall,
 };
-use renderer::{BrowserEvent, FrameId, Mount, StorageChange, StorageKey, StorageKind, TabError};
+use renderer::{FrameId, Mount, RendererEvent, StorageChange, StorageKey, StorageKind, TabError};
 use rt::JoinHandle;
 use rt::timeout;
 use tokio::sync::{oneshot, watch};
@@ -170,6 +170,10 @@ impl RendererHandle {
             .map_err(|_| io::Error::other("renderer stopped"))
     }
 
+    pub(crate) fn notify_lossy(&self, notice: HostNotice) -> bool {
+        self.client.try_notify_lossy(notice).is_ok()
+    }
+
     pub(crate) fn try_notify_release(&self, assignment: RendererAssignmentId) {
         let notice = HostNotice::Release { assignment };
         if rt::available() {
@@ -236,6 +240,54 @@ impl RendererHandle {
             Reply::Screenshot { result: Err(error) } => Err(error),
             other => Err(TabError::RendererUnavailable {
                 message: format!("unexpected reply for byte request: {other:?}"),
+            }),
+        }
+    }
+
+    pub(crate) async fn request_rgba(
+        &self,
+        assignment: RendererAssignmentId,
+        command: RendererCommand,
+    ) -> Result<crate::wire::RgbaFrame, TabError> {
+        let (response, bytes) = if let Ok(result) = timeout(
+            request_timeout(),
+            self.client.call_download(
+                RendererCall::Command {
+                    assignment,
+                    command,
+                },
+                MAX_RENDERER_STREAM_BYTES,
+            ),
+        )
+        .await
+        {
+            result.map_err(|_| TabError::ActorStopped)?
+        } else {
+            self.interrupt();
+            return Err(TabError::ActorStopped);
+        };
+        match decode_reply(assignment, response)? {
+            Reply::Rgba { result: Ok(size) } => {
+                let expected = usize::try_from(size.width)
+                    .ok()
+                    .zip(usize::try_from(size.height).ok())
+                    .and_then(|(width, height)| width.checked_mul(height))
+                    .and_then(|pixels| pixels.checked_mul(4));
+                if expected == Some(bytes.len()) {
+                    Ok(crate::wire::RgbaFrame {
+                        width: size.width,
+                        height: size.height,
+                        pixels: bytes,
+                    })
+                } else {
+                    Err(TabError::RendererUnavailable {
+                        message: "rendered frame stream length mismatch".into(),
+                    })
+                }
+            }
+            Reply::Rgba { result: Err(error) } => Err(error),
+            other => Err(TabError::RendererUnavailable {
+                message: format!("unexpected reply for RGBA request: {other:?}"),
             }),
         }
     }
@@ -364,6 +416,7 @@ struct ServiceContext {
     kill: watch::Sender<bool>,
     browser: crate::browser::BrowserHandle,
     dials: Arc<Mutex<HashMap<RequestId, ActiveDial>>>,
+    prompt: Option<Arc<crate::prompt::PromptHandler>>,
 }
 
 async fn reader_task(
@@ -448,7 +501,7 @@ fn route_event(
     assignment: RendererAssignmentId,
     generation: u64,
     frame: FrameId,
-    event: &BrowserEvent,
+    event: &RendererEvent,
 ) -> Result<(), RendererViolation> {
     let Some(assignment) = live_assignment(context, assignment)? else {
         return Ok(());
@@ -951,6 +1004,12 @@ impl WindowRouter<'_> {
                 id: renderer::WindowId::new(opened.handle.id().get()),
                 local: opened.local,
             });
+        if let Some(opened) = &window {
+            context.tabs.emit(
+                assignment.tab,
+                crate::actor::TabEvent::WindowOpened(opened.id.get()),
+            );
+        }
         send_reply(&context.responder, id, ServiceReply::OpenedWindow(window)).await
     }
 
@@ -1730,10 +1789,31 @@ impl ServiceContext {
                 Some(ServiceReply::Unit)
             }
             BrowsingContextCall::WindowOpen { .. } => Some(ServiceReply::OpenedWindow(None)),
-            BrowsingContextCall::UserPrompt { .. } => {
-                Some(ServiceReply::Prompt(renderer::PromptOutcome::Dismissed))
-            }
+            BrowsingContextCall::UserPrompt {
+                frame,
+                kind,
+                message,
+                default_value,
+            } => Some(self.sync_user_prompt(frame, kind, message, default_value)),
         }
+    }
+
+    fn sync_user_prompt(
+        &self,
+        frame: FrameId,
+        kind: renderer::PromptKind,
+        message: String,
+        default_value: Option<String>,
+    ) -> ServiceReply {
+        ServiceReply::Prompt(match &self.prompt {
+            Some(handler) => handler(crate::prompt::PromptRequest {
+                frame,
+                kind,
+                message,
+                default_value,
+            }),
+            None => renderer::PromptOutcome::Dismissed,
+        })
     }
 }
 
@@ -1847,6 +1927,7 @@ pub(crate) async fn spawn_process(
         tabs,
         carrier,
     } = services;
+    let prompt = carrier.prompt_handler();
     let (kill, kill_rx) = watch::channel(false);
     let crate::carrier::RendererLink {
         to_renderer,
@@ -1889,6 +1970,7 @@ pub(crate) async fn spawn_process(
         kill: kill.clone(),
         browser,
         dials: Arc::new(Mutex::new(HashMap::new())),
+        prompt,
     };
     if let Some(install) = services_install {
         let _ = install.send(Arc::new(SyncRouter {

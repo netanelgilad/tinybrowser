@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::sync::Weak;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use rt::JoinHandle;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -17,6 +16,7 @@ use crate::link::{RendererHandle, RendererLock, RendererServices, spawn_process}
 use crate::network::TabNetworkHandle;
 use crate::site::Site;
 use crate::storage::SessionStorage;
+use crate::wire::HostNotice;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RendererId(pub(crate) u64);
@@ -69,6 +69,29 @@ pub(crate) struct RendererProcessManager {
     inner: Arc<ManagerInner>,
 }
 
+#[derive(Default)]
+struct RegisteredFonts {
+    blobs: RwLock<Vec<Arc<[u8]>>>,
+}
+
+impl RegisteredFonts {
+    fn register(&self, bytes: Vec<u8>) -> Arc<[u8]> {
+        let bytes: Arc<[u8]> = bytes.into();
+        self.blobs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&bytes));
+        bytes
+    }
+
+    fn snapshot(&self) -> Vec<Arc<[u8]>> {
+        self.blobs
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 struct ManagerInner {
     identity: net::ValidIdentity,
     sessions: Arc<SessionStorage>,
@@ -81,6 +104,8 @@ struct ManagerInner {
     state: tokio::sync::Mutex<ManagerState>,
     spare_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
     spare_gen: watch::Sender<u64>,
+    fonts: RegisteredFonts,
+    live: Mutex<Vec<Weak<RendererHandle>>>,
 }
 
 struct ManagerState {
@@ -123,6 +148,8 @@ impl RendererProcessManager {
             state: tokio::sync::Mutex::new(ManagerState::default()),
             spare_task: tokio::sync::Mutex::new(None),
             spare_gen,
+            fonts: RegisteredFonts::default(),
+            live: Mutex::new(Vec::new()),
         });
         rt::spawn(release_loop(Arc::downgrade(&inner), release_rx));
         Self { inner }
@@ -130,6 +157,22 @@ impl RendererProcessManager {
 
     pub(crate) fn warm_spare(&self) {
         fill_spare(&self.inner);
+    }
+
+    pub(crate) fn register_font(&self, bytes: Vec<u8>) {
+        let mut live = self
+            .inner
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes = self.inner.fonts.register(bytes);
+        let notice = HostNotice::RegisterFont {
+            bytes: bytes.to_vec(),
+        };
+        live.retain(|candidate| match candidate.upgrade() {
+            Some(handle) => handle.notify_lossy(notice.clone()),
+            None => false,
+        });
     }
 
     pub(crate) async fn ensure_ready(&self) -> Result<(), SpawnError> {
@@ -468,7 +511,7 @@ async fn spawn_slot(
         return Ok(None);
     };
     let id = RendererId(inner.next.fetch_add(1, Ordering::Relaxed));
-    Ok(Some(Arc::new(
+    let process = Arc::new(
         spawn_process(
             id,
             bound,
@@ -483,5 +526,14 @@ async fn spawn_slot(
             slot,
         )
         .await?,
-    )))
+    );
+    let mut live = inner.live.lock().unwrap_or_else(PoisonError::into_inner);
+    for bytes in inner.fonts.snapshot() {
+        let _ = process.notify_lossy(HostNotice::RegisterFont {
+            bytes: bytes.to_vec(),
+        });
+    }
+    live.push(Arc::downgrade(&process));
+    drop(live);
+    Ok(Some(process))
 }

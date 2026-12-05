@@ -11,6 +11,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
 use crate::exchange::{self, Frame, RequestId};
+use crate::prompt::PromptHandler;
 use crate::renderer_session::{HostClient, Session, SyncServiceHost};
 use crate::wire::{
     BrowserCall, FromRenderer, NetworkCall, RendererAssignmentId, RendererNotice, ServiceCall,
@@ -20,7 +21,9 @@ use crate::wire::{
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — the embedded renderer shares the caller's one agent cluster, so one carrier drives one session.
 const EMBEDDED_RENDERER_LIMIT: usize = 1;
 
-pub struct EmbeddedCarrier;
+pub struct EmbeddedCarrier {
+    prompt_handler: Option<Arc<PromptHandler>>,
+}
 
 impl Default for EmbeddedCarrier {
     fn default() -> Self {
@@ -31,7 +34,16 @@ impl Default for EmbeddedCarrier {
 impl EmbeddedCarrier {
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            prompt_handler: None,
+        }
+    }
+
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+    #[must_use]
+    pub fn with_prompt_handler(mut self, handler: Arc<PromptHandler>) -> Self {
+        self.prompt_handler = Some(handler);
+        self
     }
 }
 
@@ -42,6 +54,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl RendererCarrier for EmbeddedCarrier {
     fn renderer_limit(&self) -> usize {
         EMBEDDED_RENDERER_LIMIT
+    }
+
+    fn prompt_handler(&self) -> Option<Arc<PromptHandler>> {
+        self.prompt_handler.clone()
     }
 
     fn spawn(
@@ -307,10 +323,31 @@ mod tests {
     use crate::exchange::{Frame, RequestId};
     use crate::network::TransportFactory;
     use crate::profile::{Profile, ProfilePersistence};
+    use crate::prompt::{PromptHandler, PromptRequest};
     use crate::renderer_session::SyncServiceHost;
     use crate::wire::{
         Command, RendererAssignmentId, RendererCall, ServiceCall, ServiceReply, ToRenderer,
     };
+
+    const FALLBACK_FONT: &[u8] = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../renderer/assets/fallback-sans.woff2"
+    ));
+
+    fn transport() -> TransportFactory {
+        Arc::new(|_options: &net::AgentOptions| Arc::new(TestTransport) as Arc<dyn net::Transport>)
+    }
+
+    fn open(carrier: Arc<dyn RendererCarrier>) -> Browser {
+        Browser::new(BrowserOptions {
+            profile: Profile::default(),
+            persistence: ProfilePersistence::Memory,
+            network: net::AgentOptions::default(),
+            transport: transport(),
+            carrier,
+        })
+        .expect("browser opens")
+    }
 
     struct TestTransport;
 
@@ -513,5 +550,146 @@ mod tests {
         )
         .await;
         assert!(completed.is_ok(), "kill did not stop the embedded session");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_render_document_generation_and_fonts() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let handle = browser.handle();
+                let tab = handle.create_tab().await.expect("tab");
+                tab.goto("https://example.test/a")
+                    .await
+                    .expect("first page");
+                let first = tab
+                    .document_generation(FrameId::MAIN)
+                    .await
+                    .expect("first generation");
+                tab.set_viewport(renderer::Viewport::new(
+                    64,
+                    48,
+                    renderer::DeviceScaleFactor::DEFAULT,
+                ))
+                .await
+                .expect("viewport");
+                let frame = tab.render().await.expect("render");
+                assert_eq!(frame.width, 64, "render uses the tab viewport width");
+                assert_eq!(frame.height, 48, "render uses the tab viewport height");
+                assert_eq!(
+                    frame.pixels.len(),
+                    64 * 48 * 4,
+                    "one tightly packed RGBA pixel per device pixel"
+                );
+                assert!(
+                    frame.pixels.iter().any(|pixel| *pixel != 0),
+                    "the rendered frame has painted pixels"
+                );
+
+                tab.set_viewport(renderer::Viewport::new(
+                    2100,
+                    2000,
+                    renderer::DeviceScaleFactor::DEFAULT,
+                ))
+                .await
+                .expect("large viewport");
+                let large = tab.render().await.expect("streamed render");
+                assert_eq!(
+                    large.pixels.len(),
+                    2100 * 2000 * 4,
+                    "a frame past the control-frame cap streams every pixel"
+                );
+
+                tab.goto("https://example.test/b")
+                    .await
+                    .expect("second page");
+                let second = tab
+                    .document_generation(FrameId::MAIN)
+                    .await
+                    .expect("second generation");
+                assert!(
+                    second > first,
+                    "a new document advances the generation: {first} -> {second}"
+                );
+
+                handle
+                    .register_font(FALLBACK_FONT.to_vec())
+                    .expect("the browser registers a fallback font");
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "the embedded carrier failed render, document generation, or font registration"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn embedded_prompt_handler_answers_synchronously() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(30),
+            local.run_until(async {
+                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let handler: Arc<PromptHandler> = {
+                    let seen = Arc::clone(&seen);
+                    Arc::new(move |request: PromptRequest| {
+                        let answer = match request.kind {
+                            renderer::PromptKind::Prompt => renderer::PromptOutcome::Accepted {
+                                text: Some("typed".to_owned()),
+                            },
+                            renderer::PromptKind::Confirm => {
+                                renderer::PromptOutcome::Accepted { text: None }
+                            }
+                            renderer::PromptKind::Alert => renderer::PromptOutcome::Dismissed,
+                        };
+                        seen.lock().expect("prompt log").push(request);
+                        answer
+                    })
+                };
+                let browser = open(Arc::new(
+                    EmbeddedCarrier::new().with_prompt_handler(handler),
+                ));
+                let tab = browser.handle().create_tab().await.expect("tab");
+                tab.goto("https://example.test/a").await.expect("page");
+
+                let answer = tab
+                    .execute_script(page("window.prompt('name?')"))
+                    .await
+                    .expect("prompt returns");
+                match answer {
+                    RemoteValue::String(text) => assert_eq!(text, "typed"),
+                    other => panic!("window.prompt returned {other:?}"),
+                }
+                let confirmed = tab
+                    .execute_script(page("window.confirm('ok?')"))
+                    .await
+                    .expect("confirm returns");
+                assert_eq!(
+                    confirmed,
+                    RemoteValue::Bool(true),
+                    "confirm returns the handler's acceptance"
+                );
+
+                {
+                    let seen = seen.lock().expect("prompt log");
+                    assert_eq!(seen.len(), 2, "each dialog reached the handler once");
+                    assert_eq!(seen[0].kind, renderer::PromptKind::Prompt);
+                    assert_eq!(seen[0].message, "name?");
+                    assert_eq!(seen[1].kind, renderer::PromptKind::Confirm);
+                }
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(
+            completed.is_ok(),
+            "the synchronous prompt handler deadlocked or was ignored"
+        );
     }
 }

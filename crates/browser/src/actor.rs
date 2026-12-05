@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::wire::{Command as RendererCommand, Reply};
 use renderer::{
     BrowserEvent, ConsoleLevel, DialFailure, FrameId, MAX_RESPONSE_BODY_BYTES, Mount, RemoteValue,
-    ResourceLimit, ResponseHead, TabError,
+    RendererEvent, ResourceLimit, ResponseHead, TabError,
 };
 use rt::{JoinHandle, sleep_until, timeout};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -55,7 +55,25 @@ pub enum NavigationFailure {
 pub enum TabEvent {
     Navigated,
     SameDocumentNavigation,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    NavigationStarted {
+        url: String,
+        replace: bool,
+        pending: bool,
+    },
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate
+    HistoryUpdated {
+        url: String,
+        state: String,
+        handling: renderer::HistoryHandling,
+    },
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
+    HistoryTraversal {
+        delta: i32,
+    },
     Load,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
+    LoadStopped,
     DomContentLoaded,
     NavigationFailed(NavigationFailure),
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
@@ -118,6 +136,16 @@ pub enum TabEvent {
         line: u32,
         column: u32,
     },
+    // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
+    Timer(u64),
+    // https://fetch.spec.whatwg.org/#fetch-method
+    Fetch {
+        status: u16,
+    },
+    FetchFailed,
+    ScriptFailed,
+    // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps
+    WindowOpened(u64),
     // https://chromedevtools.github.io/devtools-protocol/tot/Inspector/#event-targetCrashed
     Crashed,
 }
@@ -208,6 +236,14 @@ enum Command {
         frame: FrameId,
         request: renderer::ScreenshotRequest,
         reply: ReplySender<Vec<u8>>,
+    },
+    Render {
+        frame: FrameId,
+        reply: ReplySender<crate::wire::RgbaFrame>,
+    },
+    DocumentGeneration {
+        frame: FrameId,
+        reply: ReplySender<u64>,
     },
     RunUntilLoadTimeout {
         timeout: Duration,
@@ -540,6 +576,19 @@ impl TabHandle {
         .await
     }
 
+    pub async fn render(&self) -> Result<crate::wire::RgbaFrame, TabError> {
+        self.ask(|reply| Command::Render {
+            frame: FrameId::MAIN,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn document_generation(&self, frame: FrameId) -> Result<u64, TabError> {
+        self.ask(|reply| Command::DocumentGeneration { frame, reply })
+            .await
+    }
+
     pub async fn run_until_load_timeout(&self, timeout: Duration) -> Result<bool, TabError> {
         self.ask(|reply| Command::RunUntilLoadTimeout { timeout, reply })
             .await
@@ -659,6 +708,7 @@ pub(crate) struct RemoteWindowMessage {
 pub(crate) struct TabTask {
     pub handle: TabHandle,
     deliveries: mpsc::Sender<RemoteWindowMessage>,
+    notifier: TabNotifier,
     join: Option<JoinHandle<()>>,
 }
 
@@ -673,6 +723,7 @@ impl TabTask {
     ) -> Self {
         let (client, server) = exchange::local(COMMAND_CAPACITY);
         let subscribers = client.subscriber_probe();
+        let notifier = server.notifier();
         let handle = TabHandle {
             id,
             user_context: tab.user_context.clone(),
@@ -684,7 +735,7 @@ impl TabTask {
             partition,
             renderers,
             TabEvents {
-                notifier: server.notifier(),
+                notifier: notifier.clone(),
                 subscribers,
             },
             tabs,
@@ -695,13 +746,15 @@ impl TabTask {
         Self {
             handle,
             deliveries,
+            notifier,
             join: Some(join),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn fixture(id: TabId) -> Self {
-        let (client, _server) = exchange::local(1);
+        let (client, server) = exchange::local(1);
+        let notifier = server.notifier();
         let (deliveries, _receiver) = mpsc::channel(1);
         Self {
             handle: TabHandle {
@@ -710,12 +763,17 @@ impl TabTask {
                 client,
             },
             deliveries,
+            notifier,
             join: None,
         }
     }
 
     pub(crate) fn deliveries(&self) -> mpsc::Sender<RemoteWindowMessage> {
         self.deliveries.clone()
+    }
+
+    pub(crate) fn emit(&self, event: TabEvent) {
+        let _result = self.notifier.try_notify_lossy(event);
     }
 
     pub(crate) async fn shutdown(&mut self) {
@@ -1200,6 +1258,30 @@ impl Tab {
         result
     }
 
+    async fn renderer_request_rgba(
+        &mut self,
+        command: RendererCommand,
+    ) -> Result<crate::wire::RgbaFrame, TabError> {
+        if self.crashed {
+            return Err(TabError::RendererCrashed);
+        }
+        if self.renderer.is_none() {
+            self.mount_virtual().await?;
+        }
+        let Some(renderer) = self.renderer.clone() else {
+            return Err(TabError::ActorStopped);
+        };
+        let result = renderer.request_rgba(command).await;
+        if matches!(
+            result,
+            Err(TabError::ActorStopped | TabError::RendererUnavailable { .. })
+        ) {
+            self.mark_crashed().await;
+            return Err(TabError::RendererCrashed);
+        }
+        result
+    }
+
     async fn mount_virtual(&mut self) -> Result<(), TabError> {
         let mut mount = self
             .pending_mount
@@ -1627,25 +1709,26 @@ impl Tab {
         Some(body)
     }
 
-    async fn handle_renderer_event(&mut self, frame: FrameId, event: &BrowserEvent) {
+    async fn handle_renderer_event(&mut self, frame: FrameId, event: &RendererEvent) {
+        match event {
+            RendererEvent::Browser(event) => self.handle_browser_event(frame, event).await,
+            RendererEvent::Timer(id) => self.record_event(TabEvent::Timer(id.get())).await,
+            RendererEvent::Fetch { status } => {
+                self.record_event(TabEvent::Fetch { status: *status }).await;
+            }
+            RendererEvent::FetchFailed => self.record_event(TabEvent::FetchFailed).await,
+            RendererEvent::ScriptFailed => self.record_event(TabEvent::ScriptFailed).await,
+        }
+    }
+
+    async fn handle_browser_event(&mut self, frame: FrameId, event: &BrowserEvent) {
         match event {
             BrowserEvent::Navigated { url, outgoing_name } => {
                 self.handle_renderer_navigated(frame, url, outgoing_name.as_ref())
                     .await;
             }
             BrowserEvent::Load => self.handle_renderer_load(frame).await,
-            BrowserEvent::DomContentLoaded => {
-                if frame == FrameId::MAIN {
-                    self.record_event(TabEvent::DomContentLoaded).await;
-                } else {
-                    let url = self
-                        .tabs
-                        .frame_url(self.id, frame)
-                        .unwrap_or_else(|| "about:blank".to_owned());
-                    self.record_event(TabEvent::FrameDomContentLoaded { frame, url })
-                        .await;
-                }
-            }
+            BrowserEvent::DomContentLoaded => self.handle_dom_content_loaded(frame).await,
             BrowserEvent::NavigationStarted {
                 url,
                 replace,
@@ -1653,6 +1736,12 @@ impl Tab {
                 pending,
             } => {
                 if let Ok(url) = Url::parse(url) {
+                    self.record_event(TabEvent::NavigationStarted {
+                        url: url.to_string(),
+                        replace: *replace,
+                        pending: *pending,
+                    })
+                    .await;
                     self.history
                         .begin(frame, url, *replace, *entry, None, *pending);
                     if !*pending {
@@ -1686,6 +1775,8 @@ impl Tab {
                     .await;
             }
             BrowserEvent::HistoryTraversal { delta } => {
+                self.record_event(TabEvent::HistoryTraversal { delta: *delta })
+                    .await;
                 let _result = self.traverse(HistoryStep::Delta(*delta), frame).await;
             }
             // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#document-open-steps
@@ -1693,7 +1784,10 @@ impl Tab {
                 self.record_event(TabEvent::DocumentOpened).await;
             }
             // https://html.spec.whatwg.org/multipage/browsing-the-web.html#stop-document-loading
-            BrowserEvent::LoadStopped => self.handle_load_stopped(frame).await,
+            BrowserEvent::LoadStopped => {
+                self.record_event(TabEvent::LoadStopped).await;
+                self.handle_load_stopped(frame).await;
+            }
             // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled
             BrowserEvent::Binding { name, payload } => {
                 self.record_event(TabEvent::Binding {
@@ -1726,6 +1820,19 @@ impl Tab {
                 })
                 .await;
             }
+        }
+    }
+
+    async fn handle_dom_content_loaded(&mut self, frame: FrameId) {
+        if frame == FrameId::MAIN {
+            self.record_event(TabEvent::DomContentLoaded).await;
+        } else {
+            let url = self
+                .tabs
+                .frame_url(self.id, frame)
+                .unwrap_or_else(|| "about:blank".to_owned());
+            self.record_event(TabEvent::FrameDomContentLoaded { frame, url })
+                .await;
         }
     }
 
@@ -1838,6 +1945,12 @@ impl Tab {
         }
         self.history
             .update(frame, url.clone(), state.to_owned(), handling);
+        self.record_event(TabEvent::HistoryUpdated {
+            url: url.to_string(),
+            state: state.to_owned(),
+            handling,
+        })
+        .await;
         if frame == FrameId::MAIN {
             self.tabs.set_main_url(self.id, url.to_string());
             self.document_url = url;
@@ -2125,7 +2238,10 @@ async fn coordinator_loop(
             }
             Wake::Renderer(Some(RendererWake::Event(generation, frame, event))) => {
                 if generation == tab.mount_generation {
-                    let navigated = matches!(event, BrowserEvent::Navigated { .. });
+                    let navigated = matches!(
+                        event,
+                        RendererEvent::Browser(BrowserEvent::Navigated { .. })
+                    );
                     tab.handle_renderer_event(frame, &event).await;
                     if navigated {
                         resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
@@ -2218,11 +2334,14 @@ impl Command {
             | Command::AddBinding { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
-            Command::AddInitScript { reply, .. } => reply.is_closed(),
+            Command::AddInitScript { reply, .. } | Command::DocumentGeneration { reply, .. } => {
+                reply.is_closed()
+            }
             Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
             Command::Screenshot { reply, .. } => reply.is_closed(),
+            Command::Render { reply, .. } => reply.is_closed(),
             Command::RunUntilLoadTimeout { reply, .. } | Command::RunUntilJsTrue { reply, .. } => {
                 reply.is_closed()
             }
@@ -2288,6 +2407,13 @@ impl Command {
                 request,
                 reply,
             } => answer(reply, screenshot_frame(tab, frame, request).await),
+            Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
+            Command::DocumentGeneration { frame, reply } => answer(
+                reply,
+                tab.renderer_request(RendererCommand::DocumentGeneration { frame })
+                    .await
+                    .and_then(reply_generation),
+            ),
             Command::RunUntilLoadTimeout { timeout, reply } => {
                 if retain_load_waiter(waiters, id, timeout, reply) {
                     return TabOutcome::Retained;
@@ -2514,6 +2640,18 @@ async fn screenshot_frame(
         .await
 }
 
+async fn render_frame(tab: &mut Tab, frame: FrameId) -> Result<crate::wire::RgbaFrame, TabError> {
+    let request = renderer::ScreenshotRequest {
+        viewport_width: tab.viewport.width,
+        viewport_height: tab.viewport.height,
+        clip: None,
+        format: renderer::ScreenshotFormat::Png,
+        omit_background: false,
+    };
+    tab.renderer_request_rgba(RendererCommand::Render { frame, request })
+        .await
+}
+
 async fn serve_dom(
     tab: &mut Tab,
     frame: FrameId,
@@ -2718,6 +2856,8 @@ fn reply_unit(reply: Reply) -> Result<(), TabError> {
         Reply::Unit(result) => result,
         Reply::Value(_)
         | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
@@ -2729,6 +2869,21 @@ fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
         Reply::Value(result) => result,
         Reply::Unit(_)
         | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
+        | Reply::DocumentState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
+    }
+}
+
+fn reply_generation(reply: Reply) -> Result<u64, TabError> {
+    match reply {
+        Reply::Generation(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
@@ -2741,6 +2896,8 @@ fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
         Reply::Unit(_)
         | Reply::Value(_)
         | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
         | Reply::DocumentState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
@@ -2752,6 +2909,8 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
         Reply::Unit(_)
         | Reply::Value(_)
         | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_) => Err(TabError::ActorStopped),
     }

@@ -74,6 +74,17 @@ impl PromptBehaviorMap {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRequest {
+    pub frame: FrameId,
+    pub kind: PromptKind,
+    pub message: String,
+    pub default_value: Option<String>,
+}
+
+pub type PromptHandler = dyn Fn(PromptRequest) -> PromptOutcome + Send + Sync;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivePromptInfo {
     pub tab: TabId,
