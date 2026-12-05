@@ -22,7 +22,7 @@ pub(crate) struct StorageBroadcast {
     pub(crate) old_value: Option<String>,
     pub(crate) new_value: Option<String>,
     pub(crate) url: String,
-    pub(crate) source: (RendererAssignmentId, FrameId),
+    pub(crate) source: Option<(RendererAssignmentId, FrameId)>,
 }
 
 #[derive(Clone, Debug)]

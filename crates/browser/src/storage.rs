@@ -1,6 +1,7 @@
 // https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
 // https://w3c.github.io/IndexedDB/#database
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use net::{
@@ -9,11 +10,102 @@ use net::{
 };
 use renderer::ScriptCookie;
 use url::Url;
+use webstorage::{StorageKey, StorageKind};
 
 use crate::actor::TabId;
+use crate::broadcast::{ContextEvent, StorageBroadcast};
+use crate::context::PartitionServices;
 
 pub(crate) use webstorage::StorageAreas;
 pub(crate) type SessionStorage = webstorage::SessionStorage<TabId>;
+
+// https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OriginStorage {
+    pub origin: String,
+    pub entries: Vec<(String, String)>,
+}
+
+// https://html.spec.whatwg.org/multipage/webstorage.html#the-localstorage-attribute
+// https://w3c.github.io/IndexedDB/#database
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageState {
+    pub cookies: Vec<CookieRecord>,
+    pub local_storage: Vec<OriginStorage>,
+    pub indexed_db: Vec<OriginStorage>,
+}
+
+pub(crate) fn group_origin_rows(rows: Vec<(String, String, String)>) -> Vec<OriginStorage> {
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (origin, key, value) in rows {
+        groups.entry(origin).or_default().push((key, value));
+    }
+    groups
+        .into_iter()
+        .map(|(origin, entries)| OriginStorage { origin, entries })
+        .collect()
+}
+
+pub(crate) fn origin_storage_rows(
+    groups: Vec<OriginStorage>,
+) -> Option<Vec<(String, String, String)>> {
+    let mut rows = Vec::new();
+    for group in groups {
+        let key = StorageKey::parse(&group.origin)?;
+        let origin = key.to_string();
+        for (key, value) in group.entries {
+            rows.push((origin.clone(), key, value));
+        }
+    }
+    Some(rows)
+}
+
+pub(crate) fn changed_origins(
+    before: &[(String, String, String)],
+    after: &[(String, String, String)],
+) -> Vec<String> {
+    let group = |rows: &[(String, String, String)]| {
+        let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (origin, key, value) in rows {
+            groups
+                .entry(origin.clone())
+                .or_default()
+                .push((key.clone(), value.clone()));
+        }
+        groups
+    };
+    let before = group(before);
+    let after = group(after);
+    let origins: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    origins
+        .into_iter()
+        .filter(|origin| before.get(*origin) != after.get(*origin))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn storage_event_url(origin: &StorageKey) -> String {
+    net::origin_url(origin.origin()).map_or_default(|url| url.to_string())
+}
+
+pub(crate) fn broadcast_storage_change(
+    partition: &PartitionServices,
+    origin: &StorageKey,
+    kind: StorageKind,
+    change: &webstorage::StorageChange,
+) {
+    partition
+        .events
+        .broadcast(&ContextEvent::Storage(StorageBroadcast {
+            origin: origin.clone(),
+            kind,
+            key: change.key.clone(),
+            old_value: change.old_value.clone(),
+            new_value: change.new_value.clone(),
+            url: storage_event_url(origin),
+            source: None,
+        }));
+}
 
 // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html
 pub(crate) struct CookieStore {
@@ -145,7 +237,6 @@ impl CookieStore {
         self.lock().clear();
     }
 
-    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn import(&self, records: Vec<CookieRecord>) {
         self.lock().restore(records, self.clock.now());
     }
@@ -153,5 +244,9 @@ impl CookieStore {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn export(&self) -> Vec<CookieRecord> {
         self.lock().snapshot()
+    }
+
+    pub(crate) fn can_restore(&self, records: &[CookieRecord]) -> bool {
+        self.lock().validate_restore(records, self.clock.now())
     }
 }

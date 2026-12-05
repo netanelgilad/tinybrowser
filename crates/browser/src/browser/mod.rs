@@ -27,6 +27,8 @@ use crate::profile::{Profile, ProfilePersistence};
 use crate::prompt::PromptBroker;
 #[cfg(not(target_family = "wasm"))]
 use crate::sandbox::RendererSandbox;
+use crate::storage::{StorageState, changed_origins, group_origin_rows, origin_storage_rows};
+use webstorage::{StorageChange, StorageKey, StorageKind};
 
 const BROWSER_COMMAND_CAPACITY: usize = 256;
 const LIFECYCLE_EVENT_CAPACITY: usize = 256;
@@ -403,6 +405,123 @@ impl BrowserHandle {
         Ok(())
     }
 
+    pub fn local_storage_in(
+        &self,
+        user_context: &UserContextId,
+        origin: &str,
+    ) -> Result<Vec<(String, String)>, BrowserError> {
+        self.ensure_open()?;
+        let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        Ok(partition.local_storage.sorted_entries(&key))
+    }
+
+    pub fn clear_local_storage_in(
+        &self,
+        user_context: &UserContextId,
+        origin: &str,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        if let Some(change) = partition.local_storage.clear(&key) {
+            self.context
+                .broadcast_storage_change(user_context, &key, StorageKind::Local, &change);
+        }
+        Ok(())
+    }
+
+    pub fn session_storage(
+        &self,
+        tab: TabId,
+        origin: &str,
+    ) -> Result<Vec<(String, String)>, BrowserError> {
+        self.ensure_open()?;
+        let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
+        Ok(self.context.session_storage().sorted_entries(tab, &key))
+    }
+
+    pub fn clear_session_storage(&self, tab: TabId, origin: &str) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
+        if let Some(change) = self.context.session_storage().clear(tab, &key) {
+            let user_context = self.tabs.user_context(tab);
+            self.context.broadcast_storage_change(
+                &user_context,
+                &key,
+                StorageKind::Session,
+                &change,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn export_storage_state_in(
+        &self,
+        user_context: &UserContextId,
+    ) -> Result<StorageState, BrowserError> {
+        self.ensure_open()?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        Ok(StorageState {
+            cookies: partition.cookies.all_records(),
+            local_storage: group_origin_rows(partition.local_storage.export()),
+            indexed_db: group_origin_rows(partition.indexed_db.export()),
+        })
+    }
+
+    pub async fn import_storage_state_in(
+        &self,
+        user_context: &UserContextId,
+        state: StorageState,
+    ) -> Result<(), BrowserError> {
+        self.ensure_open()?;
+        let partition = self
+            .context
+            .partition_services(user_context)
+            .ok_or(BrowserError::UnknownUserContext)?;
+        let local_storage =
+            origin_storage_rows(state.local_storage).ok_or(BrowserError::InvalidOrigin)?;
+        let indexed_db =
+            origin_storage_rows(state.indexed_db).ok_or(BrowserError::InvalidOrigin)?;
+        if !partition.cookies.can_restore(&state.cookies) {
+            return Err(BrowserError::InvalidStorageState);
+        }
+        let previous = partition.local_storage.export();
+        partition.local_storage.import(local_storage);
+        partition.indexed_db.import(indexed_db);
+        partition.cookies.clear();
+        partition.cookies.import(state.cookies);
+        let current = partition.local_storage.export();
+        for origin in changed_origins(&previous, &current) {
+            let Some(key) = StorageKey::parse(&origin) else {
+                continue;
+            };
+            let change = StorageChange {
+                key: None,
+                old_value: None,
+                new_value: None,
+            };
+            self.context
+                .broadcast_storage_change(user_context, &key, StorageKind::Local, &change);
+        }
+        if user_context.is_default() {
+            self.context
+                .persist()
+                .await
+                .map_err(|_| BrowserError::PersistFailed)?;
+        }
+        Ok(())
+    }
+
     pub fn clear_cache(&self) -> Result<(), BrowserError> {
         self.clear_cache_in(&UserContextId::default_context())
     }
@@ -542,6 +661,9 @@ impl From<BrowserOpenError> for io::Error {
 pub enum BrowserError {
     UnknownTab,
     UnknownUserContext,
+    InvalidOrigin,
+    InvalidStorageState,
+    PersistFailed,
     TabIdExhausted,
     TooManyTabs,
     Stopped,
@@ -552,6 +674,9 @@ impl fmt::Display for BrowserError {
         match self {
             Self::UnknownTab => formatter.write_str("unknown tab"),
             Self::UnknownUserContext => formatter.write_str("unknown user context"),
+            Self::InvalidOrigin => formatter.write_str("invalid storage origin"),
+            Self::InvalidStorageState => formatter.write_str("invalid storage state"),
+            Self::PersistFailed => formatter.write_str("storage state persistence failed"),
             Self::TabIdExhausted => formatter.write_str("tab identity space exhausted"),
             Self::TooManyTabs => formatter.write_str("script-created tab limit reached"),
             Self::Stopped => formatter.write_str("browser stopped"),
@@ -560,3 +685,248 @@ impl fmt::Display for BrowserError {
 }
 
 impl std::error::Error for BrowserError {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+
+    use net::{CookieRecord, CookieSameSite};
+    use tokio::sync::{broadcast, mpsc, watch};
+    use webstorage::{StorageKey, StorageKind};
+
+    use super::{BrowserContext, BrowserError, BrowserHandle, Command, TabRegistry, UserContextId};
+    use crate::actor::TabId;
+    use crate::broadcast::ContextEvent;
+    use crate::intercept::NetworkBroker;
+    use crate::profile::store::MemoryProfileStorage;
+    use crate::prompt::PromptBroker;
+    use crate::storage::{OriginStorage, StorageState};
+
+    fn test_handle() -> (BrowserHandle, mpsc::Receiver<Command>) {
+        let context = Arc::new(
+            BrowserContext::open(
+                Arc::new(MemoryProfileStorage),
+                net::AgentOptions::default(),
+                Arc::new(net::native_transport),
+                Arc::new(NetworkBroker::new()),
+            )
+            .expect("open storage context"),
+        );
+        let identity = Arc::new(context.identity());
+        let (commands, commands_rx) = mpsc::channel(4);
+        let (_closed_tx, closed) = watch::channel(false);
+        let (lifecycle, _) = broadcast::channel(4);
+        let handle = BrowserHandle {
+            commands,
+            closed,
+            context,
+            tabs: TabRegistry::new(),
+            renderers: Arc::new(OnceLock::new()),
+            identity,
+            lifecycle,
+            network_broker: Arc::new(NetworkBroker::new()),
+            prompt_broker: Arc::new(PromptBroker::new()),
+            next_automation_session: Arc::new(AtomicU64::new(1)),
+        };
+        (handle, commands_rx)
+    }
+
+    fn cookie(name: &str, value: &str) -> CookieRecord {
+        let now = SystemTime::now();
+        CookieRecord {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            expiry: Some(now + Duration::from_hours(1)),
+            domain: "app.test".to_owned(),
+            path: "/".to_owned(),
+            created: now,
+            last_access: now,
+            host_only: true,
+            secure: false,
+            http_only: false,
+            same_site: CookieSameSite::Lax,
+            partition_key: None,
+        }
+    }
+
+    fn sample_state() -> StorageState {
+        StorageState {
+            cookies: vec![cookie("sid", "abc")],
+            local_storage: vec![OriginStorage {
+                origin: "https://app.test".to_owned(),
+                entries: vec![
+                    ("a".to_owned(), "1".to_owned()),
+                    ("b".to_owned(), "2".to_owned()),
+                ],
+            }],
+            indexed_db: vec![OriginStorage {
+                origin: "https://data.test".to_owned(),
+                entries: vec![("db".to_owned(), "{}".to_owned())],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn local_storage_returns_sorted_entries_and_clear_empties_the_origin() {
+        let (handle, _commands) = test_handle();
+        let context = UserContextId::default_context();
+        let partition = handle
+            .context
+            .partition_services(&context)
+            .expect("default partition");
+        let key = StorageKey::parse("https://app.test").expect("origin");
+        let _ = partition.local_storage.set(&key, "z", "26");
+        let _ = partition.local_storage.set(&key, "a", "1");
+
+        assert_eq!(
+            handle
+                .local_storage_in(&context, "https://app.test")
+                .expect("entries"),
+            vec![
+                ("a".to_owned(), "1".to_owned()),
+                ("z".to_owned(), "26".to_owned()),
+            ]
+        );
+        handle
+            .clear_local_storage_in(&context, "https://app.test")
+            .expect("clear");
+        assert_eq!(
+            handle
+                .local_storage_in(&context, "https://app.test")
+                .expect("entries"),
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_storage_is_per_tab_and_clear_empties_only_its_namespace() {
+        let (handle, _commands) = test_handle();
+        let first = TabId::new(1);
+        let second = TabId::new(2);
+        handle.context.create_tab(first);
+        handle.context.create_tab(second);
+        let key = StorageKey::parse("https://app.test").expect("origin");
+        let sessions = handle.context.session_storage();
+        let _ = sessions.set(first, &key, "b", "2");
+        let _ = sessions.set(first, &key, "a", "1");
+        let _ = sessions.set(second, &key, "a", "9");
+
+        assert_eq!(
+            handle
+                .session_storage(first, "https://app.test")
+                .expect("entries"),
+            vec![
+                ("a".to_owned(), "1".to_owned()),
+                ("b".to_owned(), "2".to_owned()),
+            ]
+        );
+        handle
+            .clear_session_storage(first, "https://app.test")
+            .expect("clear");
+        assert_eq!(
+            handle
+                .session_storage(first, "https://app.test")
+                .expect("entries"),
+            Vec::new()
+        );
+        assert_eq!(
+            handle
+                .session_storage(second, "https://app.test")
+                .expect("entries"),
+            vec![("a".to_owned(), "9".to_owned())]
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_state_round_trips_cookies_local_storage_and_indexed_db() {
+        let (handle, _commands) = test_handle();
+        let context = UserContextId::default_context();
+        let state = sample_state();
+        handle
+            .import_storage_state_in(&context, state.clone())
+            .await
+            .expect("import");
+        assert_eq!(
+            handle.export_storage_state_in(&context).expect("export"),
+            state
+        );
+    }
+
+    #[tokio::test]
+    async fn import_validates_before_mutating_and_keeps_existing_state() {
+        let (handle, _commands) = test_handle();
+        let context = UserContextId::default_context();
+        let state = sample_state();
+        handle
+            .import_storage_state_in(&context, state.clone())
+            .await
+            .expect("import");
+        let before = handle.export_storage_state_in(&context).expect("export");
+
+        let mut broken_origin = state.clone();
+        broken_origin.local_storage.push(OriginStorage {
+            origin: "not an origin".to_owned(),
+            entries: vec![("x".to_owned(), "1".to_owned())],
+        });
+        assert_eq!(
+            handle
+                .import_storage_state_in(&context, broken_origin)
+                .await,
+            Err(BrowserError::InvalidOrigin)
+        );
+        assert_eq!(
+            handle.export_storage_state_in(&context).expect("export"),
+            before
+        );
+
+        let mut broken_cookie = state;
+        broken_cookie.cookies = vec![cookie("bad;name", "1")];
+        assert_eq!(
+            handle
+                .import_storage_state_in(&context, broken_cookie)
+                .await,
+            Err(BrowserError::InvalidStorageState)
+        );
+        assert_eq!(
+            handle.export_storage_state_in(&context).expect("export"),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_storage_broadcasts_events() {
+        let (handle, _commands) = test_handle();
+        let context = UserContextId::default_context();
+        let partition = handle
+            .context
+            .partition_services(&context)
+            .expect("default partition");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        partition.events.subscribe(Box::new(move |event| {
+            if let ContextEvent::Storage(event) = event {
+                sink.lock().expect("events").push(event.kind);
+            }
+            true
+        }));
+        let key = StorageKey::parse("https://app.test").expect("origin");
+        let _ = partition.local_storage.set(&key, "a", "1");
+        handle
+            .clear_local_storage_in(&context, "https://app.test")
+            .expect("clear local");
+
+        let tab = TabId::new(7);
+        handle.context.create_tab(tab);
+        let _ = handle.context.session_storage().set(tab, &key, "a", "1");
+        handle
+            .clear_session_storage(tab, "https://app.test")
+            .expect("clear session");
+
+        assert_eq!(
+            *events.lock().expect("events"),
+            vec![StorageKind::Local, StorageKind::Session]
+        );
+    }
+}

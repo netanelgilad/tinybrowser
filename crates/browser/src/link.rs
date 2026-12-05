@@ -1634,7 +1634,7 @@ fn broadcast_local_storage_event(
             old_value: change.old_value.clone(),
             new_value: change.new_value.clone(),
             url: url.to_owned(),
-            source: (assignment, source),
+            source: Some((assignment, source)),
         }));
 }
 
@@ -1686,7 +1686,7 @@ fn subscribe_renderer_events(
                 old_value: event.old_value.clone(),
                 new_value: event.new_value.clone(),
                 url: event.url.clone(),
-                source: Some(event.source),
+                source: event.source,
             },
             ContextEvent::Broadcast(message) => HostNotice::BroadcastMessage {
                 origin: message.origin.clone(),

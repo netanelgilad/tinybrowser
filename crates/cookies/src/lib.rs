@@ -371,6 +371,22 @@ impl CookieJar {
         self.evict_excess();
     }
 
+    // https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-storage-model
+    #[must_use]
+    pub fn validate_restore(&self, records: &[CookieRecord], now: SystemTime) -> bool {
+        let mut scratch = Self::default();
+        for record in records {
+            let Some(stored) = scratch.sanitize(record.clone(), now) else {
+                return false;
+            };
+            scratch
+                .cookies
+                .retain(|old| !same_cookie_identity(old, &stored));
+            scratch.cookies.push(stored);
+        }
+        true
+    }
+
     fn sanitize(&self, record: CookieRecord, now: SystemTime) -> Option<StoredCookie> {
         if record.expiry.is_some_and(|expiry| expiry <= now) {
             return None;
