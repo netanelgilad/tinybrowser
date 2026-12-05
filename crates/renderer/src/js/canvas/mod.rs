@@ -735,7 +735,21 @@ fn install_text_accessors(prototype: &Object<'_>) -> Result<()> {
     );
     string_prop!(prototype, "wordSpacing", word_spacing, set_word_spacing);
     string_prop!(prototype, "fontKerning", font_kerning, set_font_kerning);
-    string_prop!(prototype, "fontStretch", font_stretch, set_font_stretch);
+    prototype.prop(
+        "fontStretch",
+        Accessor::new(
+            |this: This<Object<'_>>| {
+                with_canvas(this.0.ctx(), &this.0, |canvas| {
+                    canvas.font_stretch().as_str().to_owned()
+                })
+            },
+            |this: This<Object<'_>>, value: CanvasString| {
+                with_canvas(this.0.ctx(), &this.0, |canvas| {
+                    canvas.set_font_stretch(&value);
+                })
+            },
+        ),
+    )?;
     string_prop!(prototype, "lang", lang, set_lang);
     string_prop!(
         prototype,
@@ -3313,7 +3327,7 @@ fn draw_text_with(
         return Ok(());
     }
     let ctx = this.0.ctx();
-    let (font, align, baseline, letter_spacing, word_spacing, lang, kerning) =
+    let (font, align, baseline, letter_spacing, word_spacing, lang, kerning, stretch) =
         with_canvas(ctx, &this.0, |canvas| {
             (
                 canvas.font().to_owned(),
@@ -3323,12 +3337,19 @@ fn draw_text_with(
                 canvas.word_spacing().to_owned(),
                 canvas.lang().to_owned(),
                 canvas.font_kerning().to_owned(),
+                canvas.font_stretch(),
             )
         })?;
     let language = resolved_language(ctx, &this.0, &lang);
     let font_size = text::font_size(&font);
-    let letter_spacing = text::length_px(&letter_spacing, font_size);
-    let word_spacing = text::length_px(&word_spacing, font_size);
+    let style = text::TextStyle {
+        font: &font,
+        letter_spacing: text::length_px(&letter_spacing, font_size),
+        word_spacing: text::length_px(&word_spacing, font_size),
+        language: language.as_deref(),
+        kerning: &kerning,
+        stretch,
+    };
     let max_width = match max_width {
         None => None,
         Some(value) if value.is_finite() && value > 0.0 => Some(f32_of(value)),
@@ -3338,12 +3359,8 @@ fn draw_text_with(
     let mut font_ctx = document_font_context(ctx, &this.0)?;
     let shaped = text::shape(
         text,
-        &font,
+        &style,
         max_width,
-        letter_spacing,
-        word_spacing,
-        language.as_deref(),
-        &kerning,
         &mut font_ctx,
         text::Shaping::Glyphs,
     );
@@ -3675,7 +3692,7 @@ fn get_index_from_offset(this: This<Object<'_>>, offset: Coerced<f64>) -> Result
 
 fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>> {
     let ctx = this.0.ctx();
-    let (font, align, baseline, direction, letter_spacing, word_spacing, lang, kerning) =
+    let (font, align, baseline, direction, letter_spacing, word_spacing, lang, kerning, stretch) =
         with_canvas(ctx, &this.0, |canvas| {
             (
                 canvas.font().to_owned(),
@@ -3686,35 +3703,31 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
                 canvas.word_spacing().to_owned(),
                 canvas.lang().to_owned(),
                 canvas.font_kerning().to_owned(),
+                canvas.font_stretch(),
             )
         })?;
     let language = resolved_language(ctx, &this.0, &lang);
     let font_size = text::font_size(&font);
-    let letter_spacing = text::length_px(&letter_spacing, font_size);
-    let word_spacing = text::length_px(&word_spacing, font_size);
+    let style = text::TextStyle {
+        font: &font,
+        letter_spacing: text::length_px(&letter_spacing, font_size),
+        word_spacing: text::length_px(&word_spacing, font_size),
+        language: language.as_deref(),
+        kerning: &kerning,
+        stretch,
+    };
     let mut font_ctx = document_font_context(ctx, &this.0)?;
-    let shaped = text::shape(
-        &text,
-        &font,
-        None,
-        letter_spacing,
-        word_spacing,
-        language.as_deref(),
-        &kerning,
-        &mut font_ctx,
-        text::Shaping::Clusters,
-    );
-    let width = if word_spacing == 0.0 {
+    let shaped = text::shape(&text, &style, None, &mut font_ctx, text::Shaping::Clusters);
+    let width = if style.word_spacing == 0.0 {
         f64::from(shaped.width)
     } else {
         let unspaced = text::shape(
             &text,
-            &font,
+            &text::TextStyle {
+                word_spacing: 0.0,
+                ..style
+            },
             None,
-            letter_spacing,
-            0.0,
-            language.as_deref(),
-            &kerning,
             &mut font_ctx,
             text::Shaping::Width,
         );
@@ -3723,7 +3736,7 @@ fn measure_text(this: This<Object<'_>>, text: CanvasString) -> Result<Value<'_>>
             clippy::cast_precision_loss,
             reason = "a string with more than 2^53 spaces cannot fit in memory"
         )]
-        let spacing = f64::from(word_spacing) * spaces as f64;
+        let spacing = f64::from(style.word_spacing) * spaces as f64;
         f64::from(unspaced.width) + spacing
     };
     let width = if width == 0.0 { 0.0 } else { width };
@@ -4238,7 +4251,7 @@ fn set_font_binding(this: This<Object<'_>>, value: CanvasString) -> Result<()> {
     let Some(font) = text::canonical_font(&value, base_size, line_height) else {
         return Ok(());
     };
-    with_canvas(ctx, &this.0, |canvas| canvas.set_font(&font))
+    with_canvas(ctx, &this.0, |canvas| canvas.set_font(font))
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font

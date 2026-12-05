@@ -1,8 +1,8 @@
 // https://html.spec.whatwg.org/multipage/canvas.html#text-styles
 
 use parley::{
-    FontContext, FontFamily, FontStyle, FontWeight, Language, LayoutContext, PositionedLayoutItem,
-    StyleProperty,
+    FontContext, FontFamily, FontStyle, FontWeight, FontWidth, Language, LayoutContext,
+    PositionedLayoutItem, StyleProperty,
 };
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
@@ -11,7 +11,7 @@ use skrifa::raw::{FontRead as _, TableProvider as _};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Path, PathBuilder, Transform};
 
-use super::state::TextBaseline;
+use super::state::{CanvasFont, FontStretch, TextBaseline};
 
 pub(crate) struct TextCluster {
     pub(crate) text: String,
@@ -92,9 +92,26 @@ pub(crate) struct ShapedText {
     pub(crate) ideographic_baseline: f32,
 }
 
+// https://html.spec.whatwg.org/multipage/canvas.html#text-styles
+#[derive(Clone, Copy)]
+pub(crate) struct TextStyle<'a> {
+    pub(crate) font: &'a str,
+    pub(crate) letter_spacing: f32,
+    pub(crate) word_spacing: f32,
+    pub(crate) language: Option<&'a str>,
+    pub(crate) kerning: &'a str,
+    pub(crate) stretch: FontStretch,
+}
+
+impl TextStyle<'_> {
+    // https://drafts.csswg.org/css-fonts/#font-stretch-prop
+    pub(crate) fn font_width(&self) -> FontWidth {
+        FontWidth::from_percentage(self.stretch.percentage())
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-filltext
 #[expect(
-    clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cast_possible_truncation,
     reason = "shaping consumes the full canvas text state in one pass, and a \
@@ -102,12 +119,8 @@ pub(crate) struct ShapedText {
 )]
 pub(crate) fn shape(
     text: &str,
-    font: &str,
+    style: &TextStyle<'_>,
     max_width: Option<f32>,
-    letter_spacing: f32,
-    word_spacing: f32,
-    language: Option<&str>,
-    kerning: &str,
     font_ctx: &mut FontContext,
     shaping: Shaping,
 ) -> ShapedText {
@@ -122,7 +135,7 @@ pub(crate) fn shape(
             }
         })
         .collect();
-    let parsed = parse_font(font);
+    let parsed = parse_font(style.font);
     // https://html.spec.whatwg.org/multipage/canvas.html#text-preparation-algorithm
     let mut prepared = String::with_capacity(text.len());
     let mut byte_map = (shaping == Shaping::Clusters).then(|| Vec::with_capacity(text.len() + 1));
@@ -172,20 +185,24 @@ pub(crate) fn shape(
     if parsed.italic {
         builder.push_default(StyleProperty::FontStyle(FontStyle::Italic));
     }
-    if letter_spacing != 0.0 {
-        builder.push_default(StyleProperty::LetterSpacing(letter_spacing));
+    builder.push_default(StyleProperty::FontWidth(style.font_width()));
+    if style.letter_spacing != 0.0 {
+        builder.push_default(StyleProperty::LetterSpacing(style.letter_spacing));
     }
-    if word_spacing != 0.0 {
-        builder.push_default(StyleProperty::WordSpacing(word_spacing));
+    if style.word_spacing != 0.0 {
+        builder.push_default(StyleProperty::WordSpacing(style.word_spacing));
     }
-    if let Some(language) = language.and_then(|language| Language::parse(language).ok()) {
+    if let Some(language) = style
+        .language
+        .and_then(|language| Language::parse(language).ok())
+    {
         builder.push_default(StyleProperty::Locale(Some(language)));
     }
     let mut features = Vec::new();
     if parsed.small_caps {
         features.push("\"smcp\" 1");
     }
-    if kerning == "none" {
+    if style.kerning == "none" {
         features.push("\"kern\" 0");
     }
     if !features.is_empty() {
@@ -492,7 +509,7 @@ pub(crate) fn length_px(value: &str, font_size: f32) -> f32 {
 }
 
 // https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
-pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> Option<String> {
+pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> Option<CanvasFont> {
     let value = value.trim();
     if value.is_empty() {
         return None;
@@ -508,7 +525,10 @@ pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> O
         value,
         "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
     ) {
-        return Some("10px sans-serif".to_owned());
+        return Some(CanvasFont::new(
+            "10px sans-serif".to_owned(),
+            FontStretch::Normal,
+        ));
     }
 
     let mut style = None;
@@ -531,12 +551,10 @@ pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> O
             "bold" | "bolder" => weight = Some(700.0),
             "lighter" => weight = Some(300.0),
             "normal" => {}
-            keyword if is_stretch(keyword) => stretch = Some(keyword.to_owned()),
-            number if number.parse::<f32>().is_ok() => {
-                let value = number.parse::<f32>().ok()?;
-                weight = Some(value);
-            }
-            _ => return None,
+            _ => match FontStretch::parse(&lower) {
+                Some(parsed) => stretch = Some(parsed),
+                None => weight = Some(lower.parse::<f32>().ok()?),
+            },
         }
     }
     let size = size?;
@@ -552,15 +570,16 @@ pub(crate) fn canonical_font(value: &str, base_size: f32, line_height: f32) -> O
     if let Some(variant) = variant {
         parts.push(variant.to_owned());
     }
-    if let Some(stretch) = stretch.filter(|stretch| stretch != "normal") {
-        parts.push(stretch);
+    let stretch = stretch.unwrap_or(FontStretch::Normal);
+    if stretch != FontStretch::Normal {
+        parts.push(stretch.as_str().to_owned());
     }
     if let Some(weight) = weight.filter(|weight| (weight - 400.0).abs() > f32::EPSILON) {
         parts.push(format_number(weight));
     }
     parts.push(format!("{}px", format_number(size)));
     parts.push(families);
-    Some(parts.join(" "))
+    Some(CanvasFont::new(parts.join(" "), stretch))
 }
 
 fn length_from_token(token: &str, base_size: f32, line_height: f32) -> Option<f32> {
@@ -586,21 +605,6 @@ fn length_from_token(token: &str, base_size: f32, line_height: f32) -> Option<f3
         _ => return None,
     };
     Some(number * scale)
-}
-
-fn is_stretch(value: &str) -> bool {
-    matches!(
-        value,
-        "ultra-condensed"
-            | "extra-condensed"
-            | "condensed"
-            | "semi-condensed"
-            | "normal"
-            | "semi-expanded"
-            | "expanded"
-            | "extra-expanded"
-            | "ultra-expanded"
-    )
 }
 
 fn canonical_families(value: &str) -> Option<String> {
@@ -775,5 +779,23 @@ impl OutlinePen for GlyphPen {
 
     fn close(&mut self) {
         self.builder.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_style_maps_font_stretch_to_font_width() {
+        let style = TextStyle {
+            font: "10px serif",
+            letter_spacing: 0.0,
+            word_spacing: 0.0,
+            language: None,
+            kerning: "auto",
+            stretch: FontStretch::Condensed,
+        };
+        assert_eq!(style.font_width(), FontWidth::CONDENSED);
     }
 }

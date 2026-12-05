@@ -79,14 +79,14 @@ struct State {
     shadow_blur: f32,
     shadow_x: f32,
     shadow_y: f32,
-    font: String,
+    font: CanvasFont,
     text_align: TextAlign,
     text_baseline: TextBaseline,
     direction: Direction,
     letter_spacing: String,
     word_spacing: String,
     font_kerning: String,
-    font_stretch: String,
+    font_stretch: FontStretch,
     font_variant_caps: String,
     text_rendering: String,
     lang: String,
@@ -325,6 +325,83 @@ impl TextBaseline {
             Self::Ideographic => "ideographic",
             Self::Bottom => "bottom",
         }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/canvas.html#canvasfontstretch
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FontStretch {
+    UltraCondensed,
+    ExtraCondensed,
+    Condensed,
+    SemiCondensed,
+    Normal,
+    SemiExpanded,
+    Expanded,
+    ExtraExpanded,
+    UltraExpanded,
+}
+
+impl FontStretch {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "ultra-condensed" => Self::UltraCondensed,
+            "extra-condensed" => Self::ExtraCondensed,
+            "condensed" => Self::Condensed,
+            "semi-condensed" => Self::SemiCondensed,
+            "normal" => Self::Normal,
+            "semi-expanded" => Self::SemiExpanded,
+            "expanded" => Self::Expanded,
+            "extra-expanded" => Self::ExtraExpanded,
+            "ultra-expanded" => Self::UltraExpanded,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::UltraCondensed => "ultra-condensed",
+            Self::ExtraCondensed => "extra-condensed",
+            Self::Condensed => "condensed",
+            Self::SemiCondensed => "semi-condensed",
+            Self::Normal => "normal",
+            Self::SemiExpanded => "semi-expanded",
+            Self::Expanded => "expanded",
+            Self::ExtraExpanded => "extra-expanded",
+            Self::UltraExpanded => "ultra-expanded",
+        }
+    }
+
+    // https://drafts.csswg.org/css-fonts/#font-stretch-prop
+    pub(crate) fn percentage(self) -> f32 {
+        match self {
+            Self::UltraCondensed => 50.0,
+            Self::ExtraCondensed => 62.5,
+            Self::Condensed => 75.0,
+            Self::SemiCondensed => 87.5,
+            Self::Normal => 100.0,
+            Self::SemiExpanded => 112.5,
+            Self::Expanded => 125.0,
+            Self::ExtraExpanded => 150.0,
+            Self::UltraExpanded => 200.0,
+        }
+    }
+}
+
+// https://html.spec.whatwg.org/multipage/canvas.html#dom-context-2d-font
+#[derive(Clone)]
+pub(crate) struct CanvasFont {
+    text: String,
+    stretch: FontStretch,
+}
+
+impl CanvasFont {
+    pub(crate) fn new(text: String, stretch: FontStretch) -> Self {
+        Self { text, stretch }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
     }
 }
 
@@ -1007,13 +1084,13 @@ impl Canvas2D {
     }
 
     pub(crate) fn font(&self) -> &str {
-        &self.state.font
+        self.state.font.as_str()
     }
 
-    pub(crate) fn set_font(&mut self, value: &str) {
-        if !value.is_empty() {
-            value.clone_into(&mut self.state.font);
-        }
+    // https://github.com/whatwg/html/issues/8103 — Blink, WebKit, and Gecko let the font shorthand set fontStretch.
+    pub(crate) fn set_font(&mut self, font: CanvasFont) {
+        self.state.font_stretch = font.stretch;
+        self.state.font = font;
     }
 
     pub(crate) fn text_align(&self) -> &'static str {
@@ -1094,24 +1171,13 @@ impl Canvas2D {
         }
     }
 
-    pub(crate) fn font_stretch(&self) -> &str {
-        &self.state.font_stretch
+    pub(crate) fn font_stretch(&self) -> FontStretch {
+        self.state.font_stretch
     }
 
     pub(crate) fn set_font_stretch(&mut self, value: &str) {
-        if matches!(
-            value,
-            "ultra-condensed"
-                | "extra-condensed"
-                | "condensed"
-                | "semi-condensed"
-                | "normal"
-                | "semi-expanded"
-                | "expanded"
-                | "extra-expanded"
-                | "ultra-expanded"
-        ) {
-            value.clone_into(&mut self.state.font_stretch);
+        if let Some(stretch) = FontStretch::parse(value) {
+            self.state.font_stretch = stretch;
         }
     }
 
@@ -3124,14 +3190,14 @@ impl Default for State {
             shadow_blur: 0.0,
             shadow_x: 0.0,
             shadow_y: 0.0,
-            font: "10px sans-serif".to_owned(),
+            font: CanvasFont::new("10px sans-serif".to_owned(), FontStretch::Normal),
             text_align: TextAlign::Start,
             text_baseline: TextBaseline::Alphabetic,
             direction: Direction::Inherit,
             letter_spacing: "0px".to_owned(),
             word_spacing: "0px".to_owned(),
             font_kerning: "auto".to_owned(),
-            font_stretch: "normal".to_owned(),
+            font_stretch: FontStretch::Normal,
             font_variant_caps: "normal".to_owned(),
             text_rendering: "auto".to_owned(),
             lang: "inherit".to_owned(),
@@ -3748,6 +3814,27 @@ impl JpegQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_stretch_keeps_the_last_valid_keyword() {
+        let mut canvas = Canvas2D::new(4, 4);
+        canvas.set_font_stretch("condensed");
+        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
+        assert!((canvas.font_stretch().percentage() - 75.0).abs() < f32::EPSILON);
+        canvas.set_font_stretch("ulTra-condensed");
+        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
+    }
+
+    #[test]
+    fn font_shorthand_carries_its_stretch_into_the_state() {
+        let mut canvas = Canvas2D::new(4, 4);
+        canvas.set_font_stretch("ultra-expanded");
+        let font = super::super::text::canonical_font("condensed 10px serif", 10.0, 10.0)
+            .expect("a valid font shorthand");
+        assert_eq!(font.as_str(), "condensed 10px serif");
+        canvas.set_font(font);
+        assert_eq!(canvas.font_stretch(), FontStretch::Condensed);
+    }
 
     #[test]
     fn fill_rect_paints_pixels() {
