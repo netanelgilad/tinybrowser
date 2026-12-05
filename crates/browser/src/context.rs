@@ -330,4 +330,16 @@ impl BrowserContext {
             partition.services.cookies.delete_for_url(url, name)
         })
     }
+
+    pub(crate) fn broadcast_storage_change(
+        &self,
+        context: &UserContextId,
+        origin: &webstorage::StorageKey,
+        kind: webstorage::StorageKind,
+        change: &webstorage::StorageChange,
+    ) {
+        if let Some(partition) = self.partition(context) {
+            crate::storage::broadcast_storage_change(&partition.services, origin, kind, change);
+        }
+    }
 }

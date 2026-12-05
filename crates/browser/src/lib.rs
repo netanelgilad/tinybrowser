@@ -59,3 +59,4 @@ pub use renderer::{
     ScriptSource, TabError, TimeZone, Viewport,
 };
 pub use sandbox::RendererSandbox;
+pub use storage::{OriginStorage, StorageState};
