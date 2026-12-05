@@ -596,6 +596,7 @@ pub(crate) async fn disown(state: &Arc<BidiState>, params: &Value) -> BidiResult
 }
 
 // https://w3c.github.io/webdriver-bidi/#command-script-getRealms
+// https://w3c.github.io/webdriver-bidi/#type-script-RealmInfo
 pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiResult {
     let map = require_object(params, "params")?;
     let filter_ctx = optional_str(map, "context")?;
@@ -627,11 +628,13 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
         let url = tab.document_url_in(frame).await.unwrap_or_default();
         let origin = url::Url::parse(&url)
             .map_or_else(|_| "null".to_owned(), |u| u.origin().ascii_serialization());
+        let user_context = tab.user_context().as_str();
         realms.push(json!({
             "realm": format_realm_id(ctx, None),
             "origin": origin,
             "type": "window",
             "context": ctx,
+            "userContext": user_context,
         }));
         if let Some(set) = sandboxes.get(&(tab.id(), frame)) {
             for sb in set {
@@ -640,6 +643,7 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
                     "origin": origin,
                     "type": "window",
                     "context": ctx,
+                    "userContext": user_context,
                     "sandbox": sb,
                 }));
             }
@@ -649,6 +653,7 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
             if let Ok(tab) = state.browser.tab(id)
                 && let Ok(frames) = tab.frames().await
             {
+                let user_context = tab.user_context().as_str();
                 for frame in frames {
                     let ctx = format_context_id(id, frame.id);
                     let origin = url::Url::parse(&frame.url)
@@ -658,6 +663,7 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
                         "origin": origin,
                         "type": "window",
                         "context": ctx,
+                        "userContext": user_context,
                     }));
                     if let Some(set) = sandboxes.get(&(id, frame.id)) {
                         for sb in set {
@@ -666,6 +672,7 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
                                 "origin": origin,
                                 "type": "window",
                                 "context": ctx,
+                                "userContext": user_context,
                                 "sandbox": sb,
                             }));
                         }

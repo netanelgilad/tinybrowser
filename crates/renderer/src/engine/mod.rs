@@ -764,6 +764,16 @@ impl Engine {
         let Some(url) = url else {
             return;
         };
+        // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+        if frame == FrameId::MAIN {
+            self.pending_events.push((
+                frame,
+                BrowserEvent::MainNavigationStarted {
+                    url: url.to_string(),
+                },
+            ));
+            return;
+        }
         let snapshot = url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc");
         self.record_frame_history(
             frame,
@@ -1473,6 +1483,19 @@ impl Engine {
                 frame: FrameId::MAIN.get(),
             })?;
         document.traverse_history(url, history)
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    pub fn navigate_fragment(&mut self, url: &str) -> Result<(), TabError> {
+        let url = Url::parse(url).map_err(|_| TabError::InvalidUrl { spec: url.into() })?;
+        let document = self
+            .frames
+            .get(&FrameId::MAIN)
+            .ok_or(TabError::UnknownFrame {
+                frame: FrameId::MAIN.get(),
+            })?;
+        document.queue_fragment_navigation(url);
+        Ok(())
     }
 
     pub fn set_history(&mut self, frame: FrameId, history: &crate::protocol::HistorySnapshot) {

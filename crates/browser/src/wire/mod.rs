@@ -61,6 +61,10 @@ pub enum Command {
         url: String,
         history: renderer::HistorySnapshot,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+    NavigateFragment {
+        url: String,
+    },
     HistoryTraverseFrame {
         frame: FrameId,
         entry: EntryId,

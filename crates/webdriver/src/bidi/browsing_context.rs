@@ -15,7 +15,7 @@ use crate::bidi::protocol::{
     require_str,
 };
 use crate::navigation::{self, ReadinessError};
-use crate::session::{format_context_id, parse_context_id, random_id};
+use crate::session::{format_context_id, parse_context_id};
 
 pub(crate) async fn resolve_context(
     state: &Arc<BidiState>,
@@ -278,12 +278,7 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let resolved = url::Url::parse(url_spec)
         .or_else(|_| url::Url::parse(&base_str).and_then(|base| base.join(url_spec)))
         .map_err(|_| BidiError::invalid_argument(format!("invalid url: {url_spec}")))?;
-    let nav_id = random_id().unwrap_or_else(|_| "nav-1".to_owned());
-    state
-        .active_navigations
-        .lock()
-        .await
-        .insert((tab.id(), frame), nav_id.clone());
+    let nav_id = state.navigations.lock().await.request(tab.id(), frame);
     let events = tab.subscribe().ok();
 
     if frame == FrameId::MAIN {
@@ -372,12 +367,7 @@ pub(crate) async fn reload(state: &Arc<BidiState>, params: &Value) -> BidiResult
         )));
     }
     let (tab, frame) = resolve_context(state, ctx).await?;
-    let nav_id = random_id().unwrap_or_else(|_| "nav-1".to_owned());
-    state
-        .active_navigations
-        .lock()
-        .await
-        .insert((tab.id(), frame), nav_id.clone());
+    let nav_id = state.navigations.lock().await.request(tab.id(), frame);
     let events = tab.subscribe().ok();
     if frame == FrameId::MAIN {
         tab.reload()

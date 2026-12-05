@@ -67,7 +67,10 @@ pub(crate) async fn wait_frame_load(
     let deadline = Instant::now() + timeout;
     loop {
         match rt::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(TabEvent::FrameLoad { frame: ready, .. })) if ready == frame => return Ok(()),
+            Ok(Some(
+                TabEvent::FrameLoad { frame: ready, .. }
+                | TabEvent::SameDocumentNavigation { frame: ready, .. },
+            )) if ready == frame => return Ok(()),
             Ok(Some(_)) => {}
             Ok(None) => return Ok(()),
             Err(_) => return Err(ReadinessError::TimedOut),

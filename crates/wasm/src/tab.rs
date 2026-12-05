@@ -107,7 +107,8 @@ fn map_event(event: TabEvent, url: Option<String>) -> Option<FrameEvent> {
     let frame = FrameId::MAIN.get();
     let mapped = match event {
         TabEvent::Navigated => Event::Navigated(url.unwrap_or_default()),
-        TabEvent::SameDocumentNavigation
+        TabEvent::SameDocumentNavigation { .. }
+        | TabEvent::NavigationBegan { .. }
         | TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::FrameNavigated { .. }

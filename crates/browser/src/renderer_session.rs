@@ -710,6 +710,7 @@ impl Session {
                 | Command::CancelWait { .. }
                 | Command::WindowMessage(..)
                 | Command::HistoryTraverse { .. }
+                | Command::NavigateFragment { .. }
                 | Command::HistoryTraverseFrame { .. }
                 | Command::HistoryEvicted { .. }
                 | Command::SetHistory { .. }
@@ -1066,6 +1067,9 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         }
         Command::HistoryTraverse { url, history } => {
             Handled::Reply(Reply::Unit(engine.traverse_history(&url, &history)))
+        }
+        Command::NavigateFragment { url } => {
+            Handled::Reply(Reply::Unit(engine.navigate_fragment(&url)))
         }
         Command::HistoryTraverseFrame {
             frame,

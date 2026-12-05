@@ -573,7 +573,7 @@ impl Session {
                     }),
                 })
             }
-            TabEvent::SameDocumentNavigation => {
+            TabEvent::SameDocumentNavigation { frame, .. } if frame == FrameId::MAIN => {
                 let page = tab.clone();
                 Some(PendingEvent::SameDocument {
                     tab,
@@ -830,8 +830,9 @@ impl Session {
         let sess = session;
         match event {
             TabEvent::Navigated
-            | TabEvent::SameDocumentNavigation
+            | TabEvent::SameDocumentNavigation { .. }
             | TabEvent::NavigationStarted { .. }
+            | TabEvent::NavigationBegan { .. }
             | TabEvent::HistoryUpdated { .. }
             | TabEvent::HistoryTraversal { .. }
             | TabEvent::DocumentOpened

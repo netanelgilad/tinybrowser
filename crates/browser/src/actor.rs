@@ -57,7 +57,11 @@ pub enum NavigationFailure {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TabEvent {
     Navigated,
-    SameDocumentNavigation,
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+    SameDocumentNavigation {
+        frame: FrameId,
+        url: String,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
     NavigationStarted {
         url: String,
@@ -79,6 +83,12 @@ pub enum TabEvent {
     LoadStopped,
     DomContentLoaded,
     NavigationFailed(NavigationFailure),
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    NavigationBegan {
+        frame: FrameId,
+        url: String,
+    },
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#event-requestWillBeSent
     NavigationRequested {
         url: String,
@@ -1220,6 +1230,47 @@ impl Tab {
         Ok(())
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+    async fn goto_command(&mut self, request: GotoRequest) -> Result<(), TabError> {
+        if let Ok(url) = self.resolve_url(&request.url)
+            && self.navigates_to_fragment(&url)
+        {
+            return self
+                .renderer_request(RendererCommand::NavigateFragment {
+                    url: url.to_string(),
+                })
+                .await
+                .and_then(reply_unit);
+        }
+        let result = self.goto(&request.url, request.initiator);
+        if let Err(TabError::InvalidUrl { spec }) = &result
+            && let Ok(url) = Url::parse(spec).or_else(|_| self.document_url.join(spec))
+        {
+            self.record_event(TabEvent::NavigationBegan {
+                frame: FrameId::MAIN,
+                url: url.to_string(),
+            })
+            .await;
+            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                .await;
+        }
+        result
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    fn navigates_to_fragment(&self, url: &Url) -> bool {
+        if url.fragment().is_none() || self.renderer.is_none() {
+            return false;
+        }
+        let mut current = self.document_url.clone();
+        current.set_fragment(None);
+        let mut target = url.clone();
+        target.set_fragment(None);
+        current == target
+    }
+
     fn resolve_url(&self, spec: &str) -> Result<Url, TabError> {
         let url = Url::parse(spec)
             .or_else(|_| self.document_url.join(spec))
@@ -1517,6 +1568,21 @@ impl Tab {
         self.nav.take().map(|nav| nav.url)
     }
 
+    async fn run_data_navigation(&mut self, url: Url) {
+        self.record_event(TabEvent::NavigationBegan {
+            frame: FrameId::MAIN,
+            url: url.to_string(),
+        })
+        .await;
+        let mounted = self.commit_data_navigation(url).await;
+        self.record_event(if mounted {
+            TabEvent::Navigated
+        } else {
+            TabEvent::NavigationFailed(NavigationFailure::Failed)
+        })
+        .await;
+    }
+
     async fn commit_data_navigation(&mut self, url: Url) -> bool {
         let (content_type, body, blob_origin) = if url.scheme() == "about" && url.path() == "blank"
         {
@@ -1733,6 +1799,11 @@ impl Tab {
         if let Some(nav) = self.nav.as_mut() {
             nav.submitted = true;
         }
+        self.record_event(TabEvent::NavigationBegan {
+            frame: FrameId::MAIN,
+            url: url.to_string(),
+        })
+        .await;
         let _ = self
             .events
             .notify(TabEvent::NavigationRequested {
@@ -1935,6 +2006,36 @@ impl Tab {
         }
     }
 
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
+    async fn handle_frame_navigation_started(
+        &mut self,
+        frame: FrameId,
+        url: &str,
+        replace: bool,
+        entry: EntryId,
+        pending: bool,
+    ) {
+        let Ok(url) = Url::parse(url) else {
+            return;
+        };
+        self.record_event(TabEvent::NavigationBegan {
+            frame,
+            url: url.to_string(),
+        })
+        .await;
+        self.record_event(TabEvent::NavigationStarted {
+            url: url.to_string(),
+            replace,
+            pending,
+        })
+        .await;
+        self.history
+            .begin(frame, url, replace, entry, None, pending);
+        if !pending {
+            self.sync_histories().await;
+        }
+    }
+
     async fn handle_browser_event(&mut self, frame: FrameId, event: &BrowserEvent) {
         match event {
             BrowserEvent::Navigated { url, outgoing_name } => {
@@ -1949,18 +2050,16 @@ impl Tab {
                 entry,
                 pending,
             } => {
+                self.handle_frame_navigation_started(frame, url, *replace, *entry, *pending)
+                    .await;
+            }
+            BrowserEvent::MainNavigationStarted { url } => {
                 if let Ok(url) = Url::parse(url) {
-                    self.record_event(TabEvent::NavigationStarted {
+                    self.record_event(TabEvent::NavigationBegan {
+                        frame: FrameId::MAIN,
                         url: url.to_string(),
-                        replace: *replace,
-                        pending: *pending,
                     })
                     .await;
-                    self.history
-                        .begin(frame, url, *replace, *entry, None, *pending);
-                    if !*pending {
-                        self.sync_histories().await;
-                    }
                 }
             }
             BrowserEvent::FrameAdded { url, entry } => {
@@ -2167,12 +2266,16 @@ impl Tab {
         .await;
         if frame == FrameId::MAIN {
             self.tabs.set_main_url(self.id, url.to_string());
-            self.document_url = url;
-            self.record_event(TabEvent::SameDocumentNavigation).await;
+            self.document_url = url.clone();
         } else {
             self.tabs
                 .set_child_frame_url(self.id, frame, url.to_string());
         }
+        self.record_event(TabEvent::SameDocumentNavigation {
+            frame,
+            url: url.to_string(),
+        })
+        .await;
         self.sync_histories().await;
     }
 
@@ -2278,8 +2381,12 @@ impl Tab {
                 if matches!(result, Ok(Reply::Unit(Ok(()))))
                     && self.history.traverse_same_document(entry)
                 {
-                    self.document_url = url;
-                    self.record_event(TabEvent::SameDocumentNavigation).await;
+                    self.document_url = url.clone();
+                    self.record_event(TabEvent::SameDocumentNavigation {
+                        frame: FrameId::MAIN,
+                        url: url.to_string(),
+                    })
+                    .await;
                 }
             } else if let Some(html) = self.history.entry_local_html(entry).map(str::to_owned) {
                 self.traverse_local(entry, url, html).await?;
@@ -2440,13 +2547,7 @@ async fn coordinator_loop(
     let mut delivery_rx = Some(delivery_rx);
     loop {
         if let Some(url) = tab.take_data_navigation() {
-            let mounted = tab.commit_data_navigation(url).await;
-            tab.record_event(if mounted {
-                TabEvent::Navigated
-            } else {
-                TabEvent::NavigationFailed(NavigationFailure::Failed)
-            })
-            .await;
+            tab.run_data_navigation(url).await;
             continue;
         }
         tab.launch_navigation().await;
@@ -2625,7 +2726,7 @@ impl Command {
                 reply,
             } => answer(reply, tab.import_history(entries, current_index).await),
             Command::Goto { request, reply } => {
-                let _result = reply.send(tab.goto(&request.url, request.initiator));
+                let _result = reply.send(tab.goto_command(request).await);
             }
             Command::Execute {
                 frame,

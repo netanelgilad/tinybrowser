@@ -298,6 +298,91 @@ pub(crate) struct BufferedLogEntry {
 
 pub(crate) type SandboxMap = HashMap<(TabId, FrameId), HashSet<String>>;
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigation-id
+#[derive(Default)]
+pub(crate) struct Navigations {
+    requested: HashMap<(TabId, FrameId), String>,
+    started: HashMap<(TabId, FrameId), StartedNavigation>,
+    loading: HashMap<(TabId, FrameId), String>,
+}
+
+struct StartedNavigation {
+    id: String,
+    url: String,
+}
+
+impl Navigations {
+    pub(crate) fn request(&mut self, tab: TabId, frame: FrameId) -> String {
+        let id = new_navigation_id();
+        self.requested.insert((tab, frame), id.clone());
+        id
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    fn start(&mut self, key: (TabId, FrameId), url: &str) -> String {
+        let id = self
+            .requested
+            .remove(&key)
+            .unwrap_or_else(new_navigation_id);
+        self.started.insert(
+            key,
+            StartedNavigation {
+                id: id.clone(),
+                url: url.to_owned(),
+            },
+        );
+        id
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationCommitted
+    fn commit(&mut self, key: (TabId, FrameId)) -> Option<String> {
+        let id = self.started.remove(&key).map(|nav| nav.id);
+        match &id {
+            Some(id) => self.loading.insert(key, id.clone()),
+            None => self.loading.remove(&key),
+        };
+        id
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-domContentLoaded
+    fn loading(&self, key: (TabId, FrameId)) -> Option<String> {
+        self.loading.get(&key).cloned()
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-load
+    fn loaded(&mut self, key: (TabId, FrameId)) -> Option<String> {
+        self.loading.remove(&key)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-fragmentNavigated
+    fn same_document(&mut self, key: (TabId, FrameId)) -> String {
+        self.requested
+            .remove(&key)
+            .unwrap_or_else(new_navigation_id)
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+    fn for_request(&self, key: (TabId, FrameId)) -> Option<String> {
+        self.started
+            .get(&key)
+            .map(|nav| nav.id.clone())
+            .or_else(|| self.requested.get(&key).cloned())
+            .or_else(|| self.loading.get(&key).cloned())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
+    fn fail(&mut self, key: (TabId, FrameId)) -> (Option<String>, Option<String>) {
+        match self.started.remove(&key) {
+            Some(nav) => (Some(nav.id), Some(nav.url)),
+            None => (self.requested.remove(&key), None),
+        }
+    }
+}
+
+fn new_navigation_id() -> String {
+    crate::session::random_id().unwrap_or_else(|_| "nav-1".to_owned())
+}
+
 pub(crate) struct BidiState {
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     pub(crate) browser: BrowserHandle,
@@ -309,7 +394,7 @@ pub(crate) struct BidiState {
     pub(crate) attached_tabs: SyncMutex<HashMap<TabId, mpsc::UnboundedSender<()>>>,
     pub(crate) attaching_tabs: SyncMutex<HashSet<TabId>>,
     pub(crate) pending_tasks: SyncMutex<Vec<Task>>,
-    pub(crate) active_navigations: Arc<Mutex<HashMap<(TabId, FrameId), String>>>,
+    pub(crate) navigations: Arc<Mutex<Navigations>>,
     pub(crate) sandboxes: Arc<Mutex<SandboxMap>>,
     pub(crate) log_buffer: Arc<Mutex<VecDeque<BufferedLogEntry>>>,
     pub(crate) data_collectors: Arc<Mutex<HashMap<String, DataCollector>>>,
@@ -317,7 +402,30 @@ pub(crate) struct BidiState {
 
 impl BidiState {
     pub(crate) async fn emit(&self, method: &str, tab: Option<TabId>, params: Value) -> bool {
-        let uc = tab.and_then(|t| self.browser.tab(t).ok().map(|h| h.user_context().clone()));
+        let uc = tab.and_then(|t| self.user_context_of(t));
+        self.emit_with_context(method, tab, uc.as_ref(), params)
+            .await
+    }
+
+    pub(crate) fn user_context_of(&self, tab: TabId) -> Option<UserContextId> {
+        self.browser.tab(tab).ok().map(|h| h.user_context().clone())
+    }
+
+    // https://w3c.github.io/webdriver-bidi/#type-browsingContext-NavigationInfo
+    // https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+    pub(crate) async fn emit_with_user_context(
+        &self,
+        method: &str,
+        tab: Option<TabId>,
+        mut params: Value,
+    ) -> bool {
+        let uc = tab.and_then(|t| self.user_context_of(t));
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert(
+                "userContext".into(),
+                uc.as_ref().map_or(Value::Null, |uc| json!(uc.as_str())),
+            );
+        }
         self.emit_with_context(method, tab, uc.as_ref(), params)
             .await
     }
@@ -566,7 +674,7 @@ impl Connection {
             attached_tabs: SyncMutex::new(HashMap::new()),
             attaching_tabs: SyncMutex::new(HashSet::new()),
             pending_tasks: SyncMutex::new(Vec::new()),
-            active_navigations: Arc::new(Mutex::new(HashMap::new())),
+            navigations: Arc::new(Mutex::new(Navigations::default())),
             sandboxes: Arc::new(Mutex::new(HashMap::new())),
             log_buffer: Arc::new(Mutex::new(VecDeque::new())),
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
@@ -775,34 +883,51 @@ async fn dispatch_command(state: &Arc<BidiState>, method: &str, params: &Value) 
     }
 }
 
+#[derive(Clone, Copy)]
+enum NavStage {
+    Started,
+    Committed,
+    DomContentLoaded,
+    Loaded,
+    SameDocument,
+    Failed,
+}
+
 struct NavEvent<'a> {
     method: &'a str,
     tab_id: TabId,
     frame: FrameId,
     url: &'a str,
     timestamp: u64,
-    clear_nav: bool,
+    stage: NavStage,
 }
 
 async fn emit_nav_event(state: &Arc<BidiState>, ev: NavEvent<'_>) {
     let context = format_context_id(ev.tab_id, ev.frame);
-    let navigation = {
-        let mut navs = state.active_navigations.lock().await;
-        if ev.clear_nav {
-            navs.remove(&(ev.tab_id, ev.frame))
-        } else {
-            navs.get(&(ev.tab_id, ev.frame)).cloned()
+    let key = (ev.tab_id, ev.frame);
+    let (navigation, url) = {
+        let mut navs = state.navigations.lock().await;
+        match ev.stage {
+            NavStage::Started => (Some(navs.start(key, ev.url)), ev.url.to_owned()),
+            NavStage::Committed => (navs.commit(key), ev.url.to_owned()),
+            NavStage::DomContentLoaded => (navs.loading(key), ev.url.to_owned()),
+            NavStage::Loaded => (navs.loaded(key), ev.url.to_owned()),
+            NavStage::SameDocument => (Some(navs.same_document(key)), ev.url.to_owned()),
+            NavStage::Failed => {
+                let (id, url) = navs.fail(key);
+                (id, url.unwrap_or_else(|| ev.url.to_owned()))
+            }
         }
     };
     state
-        .emit(
+        .emit_with_user_context(
             ev.method,
             Some(ev.tab_id),
             json!({
                 "context": context,
                 "navigation": navigation,
                 "timestamp": ev.timestamp,
-                "url": ev.url,
+                "url": url,
             }),
         )
         .await;
@@ -853,6 +978,7 @@ async fn forward_console_event(
 async fn forward_channel_binding(
     state: &Arc<BidiState>,
     tab_id: TabId,
+    tab: &browser::TabHandle,
     main_ctx: &str,
     payload: &str,
 ) {
@@ -880,6 +1006,7 @@ async fn forward_channel_binding(
                     "source": {
                         "realm": realm,
                         "context": ctx,
+                        "userContext": tab.user_context().as_str(),
                     }
                 }),
             )
@@ -971,55 +1098,64 @@ async fn forward_nav_tab_event(
     event: TabEvent,
     ts: u64,
 ) {
-    let (method, frame, url, clear_nav) = match event {
-        TabEvent::NavigationRequested { url } => (
+    let (method, frame, url, nav_stage) = match event {
+        TabEvent::NavigationBegan { frame, url } => (
             "browsingContext.navigationStarted",
-            FrameId::MAIN,
+            frame,
             url,
-            false,
+            NavStage::Started,
         ),
         TabEvent::Navigated => (
             "browsingContext.navigationCommitted",
             FrameId::MAIN,
             tab.document_url().await.unwrap_or_default(),
-            false,
+            NavStage::Committed,
         ),
-        TabEvent::SameDocumentNavigation => (
+        TabEvent::SameDocumentNavigation { frame, url } => (
             "browsingContext.fragmentNavigated",
-            FrameId::MAIN,
-            tab.document_url().await.unwrap_or_default(),
-            true,
+            frame,
+            url,
+            NavStage::SameDocument,
         ),
         TabEvent::DomContentLoaded => (
             "browsingContext.domContentLoaded",
             FrameId::MAIN,
             tab.document_url().await.unwrap_or_default(),
-            false,
+            NavStage::DomContentLoaded,
         ),
         TabEvent::Load => (
             "browsingContext.load",
             FrameId::MAIN,
             tab.document_url().await.unwrap_or_default(),
-            true,
+            NavStage::Loaded,
         ),
         TabEvent::NavigationFailed(_) => (
             "browsingContext.navigationFailed",
             FrameId::MAIN,
             tab.document_url().await.unwrap_or_default(),
-            true,
+            NavStage::Failed,
         ),
-        TabEvent::FrameNavigated { frame, url, .. } => {
-            ("browsingContext.navigationCommitted", frame, url, false)
+        TabEvent::FrameNavigated { frame, url, .. } => (
+            "browsingContext.navigationCommitted",
+            frame,
+            url,
+            NavStage::Committed,
+        ),
+        TabEvent::FrameDomContentLoaded { frame, url } => (
+            "browsingContext.domContentLoaded",
+            frame,
+            url,
+            NavStage::DomContentLoaded,
+        ),
+        TabEvent::FrameLoad { frame, url } => {
+            ("browsingContext.load", frame, url, NavStage::Loaded)
         }
-        TabEvent::FrameDomContentLoaded { frame, url } => {
-            ("browsingContext.domContentLoaded", frame, url, false)
-        }
-        TabEvent::FrameLoad { frame, url } => ("browsingContext.load", frame, url, true),
         TabEvent::FrameAttached { .. }
         | TabEvent::FrameDetached { .. }
         | TabEvent::Console { .. }
         | TabEvent::ExceptionThrown { .. }
         | TabEvent::Binding { .. }
+        | TabEvent::NavigationRequested { .. }
         | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
         | TabEvent::HistoryUpdated { .. }
@@ -1041,7 +1177,7 @@ async fn forward_nav_tab_event(
             frame,
             url: &url,
             timestamp: ts,
-            clear_nav,
+            stage: nav_stage,
         },
     )
     .await;
@@ -1056,9 +1192,9 @@ async fn forward_tab_event(
     let ts = now_millis();
     let main_ctx = format_context_id(tab_id, FrameId::MAIN);
     match event {
-        event @ (TabEvent::NavigationRequested { .. }
+        event @ (TabEvent::NavigationBegan { .. }
         | TabEvent::Navigated
-        | TabEvent::SameDocumentNavigation
+        | TabEvent::SameDocumentNavigation { .. }
         | TabEvent::DomContentLoaded
         | TabEvent::Load
         | TabEvent::NavigationFailed(_)
@@ -1105,9 +1241,10 @@ async fn forward_tab_event(
             forward_exception_event(state, tab_id, tab, event, ts).await;
         }
         TabEvent::Binding { name, payload } if name == BIDI_CHANNEL_BINDING => {
-            forward_channel_binding(state, tab_id, &main_ctx, &payload).await;
+            forward_channel_binding(state, tab_id, tab, &main_ctx, &payload).await;
         }
-        TabEvent::NavigationResponded { .. }
+        TabEvent::NavigationRequested { .. }
+        | TabEvent::NavigationResponded { .. }
         | TabEvent::NavigationStarted { .. }
         | TabEvent::HistoryUpdated { .. }
         | TabEvent::HistoryTraversal { .. }
@@ -1161,12 +1298,22 @@ fn attach_intercepts(params: &mut Value, intercepts: &[browser::InterceptId]) {
     }
 }
 
-fn nav_value(is_navigation: bool, request_id: NetworkRequestId) -> Value {
-    if is_navigation {
-        Value::String(format!("nav-{request_id}"))
-    } else {
-        Value::Null
-    }
+// https://w3c.github.io/webdriver-bidi/#type-network-BaseParameters
+async fn nav_value(
+    state: &BidiState,
+    is_navigation: bool,
+    tab: Option<TabId>,
+    frame: FrameId,
+) -> Value {
+    let Some(tab) = tab.filter(|_| is_navigation) else {
+        return Value::Null;
+    };
+    state
+        .navigations
+        .lock()
+        .await
+        .for_request((tab, frame))
+        .map_or(Value::Null, Value::String)
 }
 
 fn bidi_response_data(
@@ -1213,14 +1360,16 @@ async fn forward_before_request_sent(state: &Arc<BidiState>, event: NetworkEvent
     let mut params = json!({
         "context": tab.map(|t| format_context_id(t, frame)),
         "isBlocked": is_blocked,
-        "navigation": nav_value(is_navigation, request_id),
+        "navigation": nav_value(state, is_navigation, tab, frame).await,
         "redirectCount": 0,
         "request": bidi_request_data(request_id, &url, &method, &headers, is_navigation, timestamp_ms),
         "timestamp": timestamp_ms,
         "initiator": { "type": "other" },
     });
     attach_intercepts(&mut params, &intercepts);
-    state.emit("network.beforeRequestSent", tab, params).await;
+    state
+        .emit_with_user_context("network.beforeRequestSent", tab, params)
+        .await;
 }
 
 async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
@@ -1249,14 +1398,16 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             let mut params = json!({
                 "context": tab.map(|t| format_context_id(t, frame)),
                 "isBlocked": is_blocked,
-                "navigation": nav_value(is_navigation, request_id),
+                "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
                 "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, 0),
                 "timestamp": timestamp_ms,
             });
             attach_intercepts(&mut params, &intercepts);
-            state.emit("network.responseStarted", tab, params).await;
+            state
+                .emit_with_user_context("network.responseStarted", tab, params)
+                .await;
         }
         NetworkEvent::ResponseCompleted {
             request_id,
@@ -1278,13 +1429,15 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             let params = json!({
                 "context": tab.map(|t| format_context_id(t, frame)),
                 "isBlocked": false,
-                "navigation": nav_value(is_navigation, request_id),
+                "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
                 "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
                 "response": bidi_response_data(&url, status, &status_text, from_cache, &headers, &mime_type, encoded_data_length),
                 "timestamp": timestamp_ms,
             });
-            state.emit("network.responseCompleted", tab, params).await;
+            state
+                .emit_with_user_context("network.responseCompleted", tab, params)
+                .await;
         }
         NetworkEvent::FetchError {
             request_id,
@@ -1301,13 +1454,15 @@ async fn forward_network_event(state: &Arc<BidiState>, event: NetworkEvent) {
             let params = json!({
                 "context": tab.map(|t| format_context_id(t, frame)),
                 "isBlocked": false,
-                "navigation": nav_value(is_navigation, request_id),
+                "navigation": nav_value(state, is_navigation, tab, frame).await,
                 "redirectCount": 0,
                 "request": bidi_request_data(request_id, &url, &method, &request_headers, is_navigation, timestamp_ms),
                 "timestamp": timestamp_ms,
                 "errorText": error_text,
             });
-            state.emit("network.fetchError", tab, params).await;
+            state
+                .emit_with_user_context("network.fetchError", tab, params)
+                .await;
         }
     }
 }
@@ -1327,7 +1482,7 @@ async fn forward_prompt_event(state: &Arc<BidiState>, event: PromptEvent) {
                 obj.insert("defaultValue".into(), json!(default_val));
             }
             state
-                .emit("browsingContext.userPromptOpened", Some(info.tab), params)
+                .emit_with_user_context("browsingContext.userPromptOpened", Some(info.tab), params)
                 .await;
         }
         PromptEvent::Closed {
@@ -1348,7 +1503,7 @@ async fn forward_prompt_event(state: &Arc<BidiState>, event: PromptEvent) {
                 obj.insert("userText".into(), json!(text));
             }
             state
-                .emit("browsingContext.userPromptClosed", Some(tab), params)
+                .emit_with_user_context("browsingContext.userPromptClosed", Some(tab), params)
                 .await;
         }
     }

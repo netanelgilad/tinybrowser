@@ -262,6 +262,11 @@ pub enum BrowserEvent {
         // https://html.spec.whatwg.org/multipage/browsing-the-web.html#finalize-a-cross-document-navigation
         pending: bool,
     },
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
+    MainNavigationStarted {
+        url: String,
+    },
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
     FrameAdded {
         url: String,
