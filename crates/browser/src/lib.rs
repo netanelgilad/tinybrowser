@@ -29,7 +29,7 @@ pub use browser::{
     Browser, BrowserError, BrowserHandle, BrowserLifecycleEvent, BrowserOpenError, BrowserOptions,
 };
 pub use carrier::{RendererCarrier, RendererLink};
-pub use context::{DEFAULT_USER_CONTEXT, UserContextId};
+pub use context::{DEFAULT_USER_CONTEXT, InitScriptId, UserContextId, UserContextOptions};
 pub use frames::FrameInfo;
 pub use history::{EntryId, HistoryEntry, HistorySnapshot};
 pub use intercept::{
