@@ -29,7 +29,7 @@ html5ever = { workspace = true }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 markup5ever = { workspace = true }
 net = { workspace = true }
-parley = { version = "0.13", default-features = false, features = ["libm"] }
+parley = { version = "0.14", default-features = false, features = ["libm"] }
 percent-encoding = "2"
 secure-context = { workspace = true }
 serde = { version = "1", features = ["derive"] }

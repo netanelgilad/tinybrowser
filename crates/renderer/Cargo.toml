@@ -37,15 +37,15 @@ getrandom = "0.4"
 # ECMA-402 formatting uses a locale-filtered ICU4X blob generated for the
 # supported locale set; compiled_data would retain every CLDR locale.
 fixed_decimal = { version = "0.7.2", features = ["ryu"] }
-icu_calendar = { version = "2.3.0", default-features = false }
-icu_datetime = { version = "2.3.0", default-features = false, features = ["serde"] }
-icu_decimal = { version = "2.3.0", default-features = false, features = ["alloc", "ryu", "serde"] }
-icu_experimental = { version = "0.6.0", default-features = false, features = ["ryu", "serde"] }
-icu_locale = { version = "2.3.1", default-features = false, features = ["serde"] }
-icu_locale_core = "2.3.0"
-icu_provider = { version = "2.3.1", default-features = false }
-icu_provider_adapters = { version = "2.3.0", features = ["serde"] }
-icu_provider_blob = { version = "2.3.0", features = ["alloc"] }
+icu_calendar = { version = "2.4.0", default-features = false }
+icu_datetime = { version = "2.4.0", default-features = false, features = ["serde"] }
+icu_decimal = { version = "2.4.0", default-features = false, features = ["alloc", "ryu", "serde"] }
+icu_experimental = { version = "0.7.0", default-features = false, features = ["ryu", "serde"] }
+icu_locale = { version = "2.4.0", default-features = false, features = ["serde"] }
+icu_locale_core = "2.4.0"
+icu_provider = { version = "2.4.0", default-features = false }
+icu_provider_adapters = { version = "2.4.0", features = ["serde"] }
+icu_provider_blob = { version = "2.4.0", features = ["alloc"] }
 writeable = "0.6"
 # The engine waits on nothing itself: `sync` for the wake handle. A carrier
 # brings its own runtime.
@@ -59,7 +59,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Style / layout / paint.
 
-parley = { version = "0.13", default-features = false, features = ["libm"] }
+parley = { version = "0.14", default-features = false, features = ["libm"] }
 png = "0.18"
 # SVG `naturalWidth`/`naturalHeight` read Blitz's parsed intrinsic lengths.
 svgtypes = "0.16"
