@@ -1057,7 +1057,7 @@ impl Tab {
             head: ResponseHead {
                 history: history.renderer_snapshot(),
                 viewport: Some(self.viewport),
-                init_scripts: self.init_scripts.clone(),
+                init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings.clone(),
                 ..ResponseHead::local(
                     url.clone(),

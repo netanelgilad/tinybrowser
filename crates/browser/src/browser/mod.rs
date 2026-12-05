@@ -494,18 +494,11 @@ impl BrowserHandle {
         Ok(self.context.session_storage().sorted_entries(tab, &key))
     }
 
+    // https://html.spec.whatwg.org/multipage/webstorage.html#the-sessionstorage-attribute
     pub fn clear_session_storage(&self, tab: TabId, origin: &str) -> Result<(), BrowserError> {
         self.ensure_open()?;
         let key = StorageKey::parse(origin).ok_or(BrowserError::InvalidOrigin)?;
-        if let Some(change) = self.context.session_storage().clear(tab, &key) {
-            let user_context = self.tabs.user_context(tab);
-            self.context.broadcast_storage_change(
-                &user_context,
-                &key,
-                StorageKind::Session,
-                &change,
-            );
-        }
+        self.context.session_storage().clear(tab, &key);
         Ok(())
     }
 
@@ -968,7 +961,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clearing_storage_broadcasts_events() {
+    async fn import_skips_an_expired_cookie_but_rejects_a_malformed_one() {
+        let (handle, _commands) = test_handle();
+        let context = UserContextId::default_context();
+        let mut state = sample_state();
+        let expired = CookieRecord {
+            expiry: Some(SystemTime::now() - Duration::from_hours(1)),
+            ..cookie("old", "1")
+        };
+        state.cookies.push(expired);
+        handle
+            .import_storage_state_in(&context, state)
+            .await
+            .expect("an expired cookie is dropped, not rejected");
+        let exported = handle.export_storage_state_in(&context).expect("export");
+        assert_eq!(exported.cookies.len(), 1, "the expired cookie was dropped");
+        assert_eq!(exported.cookies[0].name, "sid");
+
+        let mut malformed = sample_state();
+        malformed.cookies = vec![cookie("bad;name", "1")];
+        assert_eq!(
+            handle.import_storage_state_in(&context, malformed).await,
+            Err(BrowserError::InvalidStorageState)
+        );
+        assert_eq!(
+            handle.export_storage_state_in(&context).expect("export"),
+            exported,
+            "the rejected import did not mutate the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_local_storage_broadcasts_events_but_session_storage_stays_tab_scoped() {
         let (handle, _commands) = test_handle();
         let context = UserContextId::default_context();
         let partition = handle
@@ -996,10 +1020,7 @@ mod tests {
             .clear_session_storage(tab, "https://app.test")
             .expect("clear session");
 
-        assert_eq!(
-            *events.lock().expect("events"),
-            vec![StorageKind::Local, StorageKind::Session]
-        );
+        assert_eq!(*events.lock().expect("events"), vec![StorageKind::Local]);
     }
 
     struct NoRenderer;

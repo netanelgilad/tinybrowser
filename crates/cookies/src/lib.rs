@@ -376,6 +376,9 @@ impl CookieJar {
     pub fn validate_restore(&self, records: &[CookieRecord], now: SystemTime) -> bool {
         let mut scratch = Self::default();
         for record in records {
+            if record.expiry.is_some_and(|expiry| expiry <= now) {
+                continue;
+            }
             let Some(stored) = scratch.sanitize(record.clone(), now) else {
                 return false;
             };
@@ -2054,6 +2057,17 @@ mod tests {
             jar.restore(vec![bad.clone()], at(NOW));
             assert!(jar.snapshot().is_empty(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn validate_restore_skips_expired_records_but_rejects_malformed() {
+        let jar = CookieJar::default();
+        let expired = CookieRecord {
+            expiry: Some(at(NOW) - DAY),
+            ..record("old", "1")
+        };
+        assert!(jar.validate_restore(&[expired, record("ok", "1")], at(NOW)));
+        assert!(!jar.validate_restore(&[record("bad;name", "1")], at(NOW)));
     }
 
     #[test]
