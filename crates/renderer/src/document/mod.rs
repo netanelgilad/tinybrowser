@@ -1589,10 +1589,12 @@ impl Document {
         let previous_history = self.world.borrow().doc().history.clone();
         self.apply_document_url_same_origin(url.as_str());
         self.world.borrow().doc_mut().history = history.clone();
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment
+        let serialized_state = history.state.as_deref().filter(|state| *state != "null");
         let restored_state = self
             .js
             .as_ref()
-            .map(|js| js.restore_history(history.state.as_deref(), history.length))
+            .map(|js| js.restore_history(serialized_state, history.length))
             .transpose();
         match restored_state {
             Ok(Some(state)) => self.fire_js(|js| js.fire_popstate(&state)),

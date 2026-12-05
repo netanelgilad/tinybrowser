@@ -2381,6 +2381,7 @@ impl Tab {
                 if matches!(result, Ok(Reply::Unit(Ok(()))))
                     && self.history.traverse_same_document(entry)
                 {
+                    self.tabs.set_main_url(self.id, url.to_string());
                     self.document_url = url.clone();
                     self.record_event(TabEvent::SameDocumentNavigation {
                         frame: FrameId::MAIN,
