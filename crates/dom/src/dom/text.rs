@@ -204,7 +204,9 @@ fn level_of(base: &BaseDocument, node: BlitzId) -> Level {
                     Level::Inline
                 }
             }
-            DisplayOutside::None | DisplayOutside::InternalTable => Level::Inline,
+            DisplayOutside::None | DisplayOutside::InternalTable | DisplayOutside::InternalRuby => {
+                Level::Inline
+            }
         };
     }
     if html && local == "p" {
