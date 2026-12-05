@@ -9,7 +9,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-blitz-dom = { version = "=0.3.0-beta.5", default-features = false, features = [
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = [
     "svg",
     "woff",
     "accessibility",
@@ -19,8 +19,8 @@ blitz-dom = { version = "=0.3.0-beta.5", default-features = false, features = [
     "floats",
     "writing-mode",
 ] }
-blitz-html = "=0.3.0-beta.5"
-blitz-traits = "=0.3.0-beta.5"
+blitz-html = "=0.3.0-beta.6"
+blitz-traits = "=0.3.0-beta.6"
 encoding_rs = "0.8"
 html5ever = { workspace = true }
 # ECMA-262 local time is the host zone. WASI libc ships no tzdb, and minimal
