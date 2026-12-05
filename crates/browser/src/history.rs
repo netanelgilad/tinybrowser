@@ -2,6 +2,7 @@
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#session-history-entry
 
 use std::collections::HashMap;
+use std::fmt;
 
 pub use renderer::EntryId;
 use renderer::HistorySnapshot as RendererHistorySnapshot;
@@ -51,6 +52,7 @@ pub struct HistoryEntry {
     id: EntryId,
     url: Url,
     title: String,
+    local_html: Option<String>,
 }
 
 impl HistoryEntry {
@@ -67,6 +69,63 @@ impl HistoryEntry {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    #[must_use]
+    pub fn local_html(&self) -> Option<&str> {
+        self.local_html.as_deref()
+    }
+
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        self.local_html.is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImportedHistoryEntry {
+    Remote { url: Url },
+    Local { url: Url, html: String },
+}
+
+impl ImportedHistoryEntry {
+    #[must_use]
+    pub fn url(&self) -> &Url {
+        match self {
+            Self::Remote { url } | Self::Local { url, .. } => url,
+        }
+    }
+
+    #[must_use]
+    pub fn local_html(&self) -> Option<&str> {
+        match self {
+            Self::Remote { .. } => None,
+            Self::Local { html, .. } => Some(html),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HistoryImportError {
+    Empty,
+    IndexOutOfRange { index: usize, entries: usize },
+    UrlTooLong,
+    TooManyEntries,
+}
+
+impl fmt::Display for HistoryImportError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => formatter.write_str("history has no entries"),
+            Self::IndexOutOfRange { index, entries } => {
+                write!(
+                    formatter,
+                    "history index {index} is out of range for {entries} entries"
+                )
+            }
+            Self::UrlTooLong => formatter.write_str("history url exceeds the url limit"),
+            Self::TooManyEntries => formatter.write_str("history exceeds the entry limit"),
+        }
     }
 }
 
@@ -96,6 +155,7 @@ struct Entry {
     url: Url,
     title: String,
     state: Option<String>,
+    local_html: Option<String>,
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#document-state
     document: u64,
 }
@@ -147,6 +207,7 @@ impl SessionHistory {
             url: blank,
             title: String::new(),
             state: None,
+            local_html: None,
             document: 0,
         });
         history.frames.insert(FrameId::MAIN, vec![EntryId::new(0)]);
@@ -225,6 +286,7 @@ impl SessionHistory {
                 id: entry.id,
                 url: entry.url.clone(),
                 title: entry.title.clone(),
+                local_html: entry.local_html.clone(),
             })
             .collect();
         let current_index = self
@@ -276,6 +338,7 @@ impl SessionHistory {
             url,
             title: String::new(),
             state: None,
+            local_html: None,
             document,
         });
         self.frames.insert(frame, vec![id]);
@@ -358,6 +421,7 @@ impl SessionHistory {
         }
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
             entry.url = url;
+            entry.local_html = None;
         }
         self.evict_excess_entries(id);
     }
@@ -417,16 +481,146 @@ impl SessionHistory {
                 let Some(title) = self.locate(active).map(|entry| entry.title.clone()) else {
                     return;
                 };
+                let local_html = self
+                    .locate(active)
+                    .and_then(|entry| entry.local_html.clone());
                 self.truncate_forward();
                 let step = self.current_step.saturating_add(1);
                 let id = self.insert_entry(frame, step, None, url, None, Some(state));
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
                     entry.document = document;
                     entry.title = title;
+                    entry.local_html = local_html;
                 }
                 self.current_step = step;
             }
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    pub(crate) fn mount_local(
+        &mut self,
+        url: Url,
+        html: String,
+        name: Option<renderer::ContextName>,
+    ) -> Option<EntryId> {
+        if url.as_str().len() > MAX_HISTORY_URL_BYTES {
+            return None;
+        }
+        let active = self.active_entry(FrameId::MAIN)?;
+        let entry = self.locate(active)?;
+        let replace = entry.url == url || self.is_pristine_initial(entry);
+        if replace {
+            let index = self.locate_index(active)?;
+            let old_document = self.entries[index].document;
+            let document = self.take_document();
+            self.entries[index].url = url;
+            self.entries[index].local_html = Some(html);
+            self.entries[index].title = String::new();
+            self.entries[index].state = None;
+            self.entries[index].document = document;
+            if let Some(name) = name {
+                self.names.insert(document, name);
+            }
+            if !self
+                .entries
+                .iter()
+                .any(|entry| entry.document == old_document)
+            {
+                self.names.remove(&old_document);
+            }
+            self.evict_excess_entries(active);
+            return Some(active);
+        }
+        self.truncate_forward();
+        let step = self.current_step.saturating_add(1);
+        let id = self.insert_entry(FrameId::MAIN, step, None, url, name, None);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.local_html = Some(html);
+        }
+        self.current_step = step;
+        Some(id)
+    }
+
+    fn is_pristine_initial(&self, entry: &Entry) -> bool {
+        self.entries.len() == 1
+            && self.current_step == 0
+            && entry.step == 0
+            && entry.url == net::about_blank()
+            && entry.local_html.is_none()
+    }
+
+    pub(crate) fn entry_local_html(&self, entry: EntryId) -> Option<&str> {
+        self.locate(entry)
+            .and_then(|entry| entry.local_html.as_deref())
+    }
+
+    pub(crate) fn import(
+        &mut self,
+        entries: Vec<ImportedHistoryEntry>,
+        current_index: usize,
+    ) -> Result<EntryId, HistoryImportError> {
+        if entries.is_empty() {
+            return Err(HistoryImportError::Empty);
+        }
+        if current_index >= entries.len() {
+            return Err(HistoryImportError::IndexOutOfRange {
+                index: current_index,
+                entries: entries.len(),
+            });
+        }
+        for entry in &entries {
+            if entry.url().as_str().len() > MAX_HISTORY_URL_BYTES {
+                return Err(HistoryImportError::UrlTooLong);
+            }
+        }
+        let len = entries.len();
+        let len64 = u64::try_from(len).map_err(|_| HistoryImportError::TooManyEntries)?;
+        let current_step =
+            u64::try_from(current_index).map_err(|_| HistoryImportError::IndexOutOfRange {
+                index: current_index,
+                entries: len,
+            })?;
+        let base = self.next_entry.max(
+            self.entries
+                .iter()
+                .map(|entry| entry.id.get().saturating_add(1))
+                .max()
+                .unwrap_or(0),
+        );
+        let mut ids = Vec::with_capacity(len);
+        let mut replaced = Vec::with_capacity(len);
+        for (index, imported) in entries.into_iter().enumerate() {
+            let offset = u64::try_from(index).map_err(|_| HistoryImportError::TooManyEntries)?;
+            let id = EntryId::new(base.saturating_add(offset));
+            ids.push(id);
+            let document = self.next_document.saturating_add(offset);
+            let (url, local_html) = match imported {
+                ImportedHistoryEntry::Remote { url } => (url, None),
+                ImportedHistoryEntry::Local { url, html } => (url, Some(html)),
+            };
+            replaced.push(Entry {
+                id,
+                step: offset,
+                url,
+                title: String::new(),
+                state: None,
+                local_html,
+                document,
+            });
+        }
+        let previous: Vec<EntryId> = self.entries.iter().map(|entry| entry.id).collect();
+        self.evicted.extend(previous);
+        self.entries = replaced;
+        self.frames = HashMap::from([(FrameId::MAIN, ids.clone())]);
+        self.pending.clear();
+        self.names.clear();
+        self.current_step = current_step;
+        self.next_entry = base.saturating_add(len64);
+        self.next_document = self.next_document.saturating_add(len64);
+        let current = ids[current_index];
+        self.evict_excess_entries(current);
+        Ok(current)
     }
 
     pub(crate) fn commit(&mut self, commit: Commit) -> bool {
@@ -643,6 +837,7 @@ impl SessionHistory {
             url,
             title: String::new(),
             state,
+            local_html: None,
             document,
         });
         self.frames.entry(frame).or_default().push(id);
@@ -657,6 +852,7 @@ impl SessionHistory {
                 entry.url.as_str().len()
                     + entry.title.len()
                     + entry.state.as_ref().map_or(0, String::len)
+                    + entry.local_html.as_ref().map_or(0, String::len)
             })
             .sum()
     }
@@ -721,6 +917,7 @@ impl SessionHistory {
         self.entries[index].url = url;
         self.entries[index].title = String::new();
         self.entries[index].state = None;
+        self.entries[index].local_html = None;
         self.entries[index].document = document;
         if let Some(name) = name {
             self.names.insert(document, name);
@@ -749,7 +946,7 @@ impl SessionHistory {
 
 #[cfg(test)]
 mod tests {
-    use super::{Commit, EntryId, HistoryStep, SessionHistory};
+    use super::{Commit, EntryId, HistoryStep, ImportedHistoryEntry, SessionHistory};
     use renderer::FrameId;
     use url::Url;
 
@@ -1223,5 +1420,208 @@ mod tests {
             );
         }
         assert!(history.total_bytes() <= super::MAX_HISTORY_TOTAL_BYTES);
+    }
+
+    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+    #[test]
+    fn local_entries_round_trip_their_html() {
+        let mut history = SessionHistory::new(url("about:blank"), None);
+        let first = history
+            .mount_local(
+                url("https://example.com/local"),
+                "<p>first</p>".into(),
+                None,
+            )
+            .expect("local entry");
+        let snapshot = history.snapshot();
+        assert_eq!(
+            snapshot.entries().len(),
+            1,
+            "a fresh tab's blank entry is replaced"
+        );
+        assert_eq!(
+            snapshot.entries()[0].url().as_str(),
+            "https://example.com/local"
+        );
+        assert_eq!(snapshot.entries()[0].local_html(), Some("<p>first</p>"));
+        assert_eq!(snapshot.current_index(), 0);
+        assert_eq!(snapshot.entries()[0].id(), first);
+
+        let same = history
+            .mount_local(url("https://example.com/local"), "<p>same</p>".into(), None)
+            .expect("same-url mount");
+        assert_eq!(same, first);
+        assert_eq!(
+            history.snapshot().entries().len(),
+            1,
+            "a mount at the current url replaces the entry"
+        );
+        assert_eq!(history.entry_local_html(same), Some("<p>same</p>"));
+
+        let second = history
+            .mount_local(url("https://example.com/next"), "<p>next</p>".into(), None)
+            .expect("pushed local entry");
+        let snapshot = history.snapshot();
+        assert_eq!(snapshot.entries().len(), 2);
+        assert_eq!(snapshot.current_index(), 1);
+        assert_eq!(snapshot.entries()[1].local_html(), Some("<p>next</p>"));
+
+        let target = history
+            .target_step(HistoryStep::Delta(-1), FrameId::MAIN)
+            .expect("back target");
+        let entry = history
+            .active_entry_at(FrameId::MAIN, target)
+            .expect("back entry");
+        assert_eq!(entry, first);
+        assert!(
+            !history.same_document(entry, second),
+            "each local mount is a new document"
+        );
+        assert_eq!(history.entry_local_html(entry), Some("<p>same</p>"));
+        assert!(history.commit(Commit::Traverse {
+            entry,
+            url: url("https://example.com/local"),
+        }));
+        assert_eq!(
+            history.entry_local_html(history.current_entry()),
+            Some("<p>same</p>"),
+            "a reload reads the entry's stored payload"
+        );
+
+        let third = history
+            .mount_local(
+                url("https://example.com/third"),
+                "<p>third</p>".into(),
+                None,
+            )
+            .expect("push after back");
+        assert!(third.get() > second.get());
+        let snapshot = history.snapshot();
+        let urls: Vec<&str> = snapshot
+            .entries()
+            .iter()
+            .map(|entry| entry.url().as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://example.com/local", "https://example.com/third"],
+            "a push after going back truncates the forward branch"
+        );
+        assert_eq!(snapshot.current_index(), 1);
+        assert_eq!(
+            history.entry_local_html(third),
+            Some("<p>third</p>"),
+            "the truncated forward entry is gone"
+        );
+    }
+
+    #[test]
+    fn import_is_atomic_and_exposes_local_documents() {
+        let mut history = SessionHistory::new(url("about:blank"), None);
+        history.commit(push("https://example.com/a", None));
+        let before = history.snapshot();
+        assert_eq!(history.take_evicted(), Vec::new());
+
+        let empty = history
+            .import(Vec::new(), 0)
+            .expect_err("an empty history is invalid");
+        assert_eq!(empty, super::HistoryImportError::Empty);
+        assert_eq!(
+            history.snapshot(),
+            before,
+            "an empty import changes nothing"
+        );
+
+        let outside = history
+            .import(
+                vec![ImportedHistoryEntry::Remote {
+                    url: url("https://example.com/only"),
+                }],
+                1,
+            )
+            .expect_err("an out-of-range index is invalid");
+        assert_eq!(
+            outside,
+            super::HistoryImportError::IndexOutOfRange {
+                index: 1,
+                entries: 1
+            }
+        );
+        assert_eq!(
+            history.snapshot(),
+            before,
+            "an out-of-range index changes nothing"
+        );
+        assert_eq!(
+            history.take_evicted(),
+            Vec::new(),
+            "a rejected import evicts nothing"
+        );
+
+        let long = url(&format!(
+            "https://example.com/{}",
+            "u".repeat(super::MAX_HISTORY_URL_BYTES)
+        ));
+        let too_long = history
+            .import(vec![ImportedHistoryEntry::Remote { url: long }], 0)
+            .expect_err("an overlong url is invalid");
+        assert_eq!(too_long, super::HistoryImportError::UrlTooLong);
+        assert_eq!(
+            history.snapshot(),
+            before,
+            "an overlong url changes nothing"
+        );
+        assert_eq!(history.take_evicted(), Vec::new());
+
+        let current = history
+            .import(
+                vec![
+                    ImportedHistoryEntry::Remote {
+                        url: url("https://example.com/one"),
+                    },
+                    ImportedHistoryEntry::Local {
+                        url: url("https://example.com/two"),
+                        html: "<p>two</p>".into(),
+                    },
+                ],
+                1,
+            )
+            .expect("a valid import");
+        let snapshot = history.snapshot();
+        assert_eq!(snapshot.entries().len(), 2);
+        assert_eq!(snapshot.current_index(), 1);
+        assert_eq!(snapshot.entries()[0].local_html(), None);
+        assert_eq!(snapshot.entries()[1].local_html(), Some("<p>two</p>"));
+        assert_eq!(snapshot.entries()[1].id(), current);
+        assert_eq!(history.entry_local_html(current), Some("<p>two</p>"));
+        let evicted = history.take_evicted();
+        assert!(
+            evicted.contains(&EntryId::new(0)),
+            "the replaced history's ids are reported evicted"
+        );
+        assert!(
+            !evicted.contains(&current),
+            "imported ids never collide with evicted ids"
+        );
+        assert_eq!(history.current_entry(), current);
+        assert_eq!(history.renderer_snapshot().length, 2);
+        assert_eq!(history.renderer_snapshot().index, 1);
+    }
+
+    #[test]
+    fn import_keeps_the_current_entry_inside_the_history_limits() {
+        let mut history = SessionHistory::new(url("about:blank"), None);
+        let entries: Vec<ImportedHistoryEntry> = (0..=super::MAX_HISTORY_ENTRIES)
+            .map(|index| ImportedHistoryEntry::Remote {
+                url: url(&format!("https://example.com/{index}")),
+            })
+            .collect();
+        let current = history
+            .import(entries, super::MAX_HISTORY_ENTRIES)
+            .expect("a large import");
+        let snapshot = history.snapshot();
+        assert_eq!(snapshot.entries().len(), super::MAX_HISTORY_ENTRIES);
+        assert_eq!(snapshot.entries().last().expect("last").id(), current);
+        assert_eq!(snapshot.current_index(), super::MAX_HISTORY_ENTRIES - 1);
     }
 }

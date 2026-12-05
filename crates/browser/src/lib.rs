@@ -32,7 +32,7 @@ pub use browser::{
 pub use carrier::{RendererCarrier, RendererLink};
 pub use context::{DEFAULT_USER_CONTEXT, UserContextId};
 pub use frames::FrameInfo;
-pub use history::{EntryId, HistoryEntry, HistorySnapshot};
+pub use history::{EntryId, HistoryEntry, HistorySnapshot, ImportedHistoryEntry};
 pub use intercept::{
     InterceptDecision, InterceptId, InterceptPhase, InterceptResolveError, InterceptRule,
     InterceptScope, NetworkBroker, NetworkEvent, NetworkRequestId, UrlPattern, now_millis,

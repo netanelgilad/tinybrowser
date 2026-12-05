@@ -489,6 +489,11 @@ where
     }
 
     #[must_use]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    #[must_use]
     pub(crate) fn subscriber_probe(&self) -> SubscriberProbe<IN> {
         SubscriberProbe {
             subscribers: Arc::clone(&self.subscribers),
