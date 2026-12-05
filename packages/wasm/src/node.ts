@@ -63,3 +63,31 @@ export function createNodeTransport(
   }
   return createFetchTransport({ ...rest, fetch: selected });
 }
+
+export { serveCdp } from "./serve-cdp.ts";
+export type {
+  CdpCoreAdapter,
+  CdpOutboundMessage,
+  CdpServerHandle,
+} from "./serve-cdp.ts";
+export { serveWebDriver } from "./serve-webdriver.ts";
+export type {
+  WebDriverBidiOutbound,
+  WebDriverCoreAdapter,
+  WebDriverHttpOutbound,
+  WebDriverHttpPending,
+  WebDriverHttpReply,
+  WebDriverHttpResult,
+  WebDriverOutbound,
+  WebDriverServerHandle,
+} from "./serve-webdriver.ts";
+export type {
+  BodyRead,
+  ProtocolRejection,
+  ResolvedServeOptions,
+  ServeProtocolOptions,
+  UpgradeRejection,
+  UpgradeValidation,
+  WebSocketPeerHandlers,
+  WebSocketPeerOptions,
+} from "./node-protocol.ts";
