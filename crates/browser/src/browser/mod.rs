@@ -14,7 +14,9 @@ use self::task::BrowserTask;
 use crate::actor::{NavigationInitiator, TabHandle, TabId};
 use crate::automation::{AutomationSession, AutomationSessionId};
 use crate::carrier::RendererCarrier;
-use crate::context::{BrowserContext, UserContextId};
+use crate::context::{
+    BrowserContext, InitScriptId, ResolvedUserContextOptions, UserContextId, UserContextOptions,
+};
 use crate::intercept::NetworkBroker;
 use crate::manager::{RendererProcessManager, RendererState, SpawnError};
 use crate::network::TransportFactory;
@@ -148,6 +150,7 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<(), BrowserError>>,
     },
     CreateUserContext {
+        options: Box<ResolvedUserContextOptions>,
         reply: oneshot::Sender<UserContextId>,
     },
     RemoveUserContext {
@@ -323,8 +326,52 @@ impl BrowserHandle {
     }
 
     pub async fn create_user_context(&self) -> Result<UserContextId, BrowserError> {
-        self.call(|reply| Command::CreateUserContext { reply })
+        self.create_user_context_with(UserContextOptions::default())
             .await
+    }
+
+    pub async fn create_user_context_with(
+        &self,
+        options: UserContextOptions,
+    ) -> Result<UserContextId, BrowserError> {
+        let options = resolve_user_context_options(options)?;
+        self.call(|reply| Command::CreateUserContext {
+            options: Box::new(options),
+            reply,
+        })
+        .await
+    }
+
+    pub fn user_context_identity(
+        &self,
+        user_context: &UserContextId,
+    ) -> Result<net::ValidIdentity, BrowserError> {
+        self.ensure_open()?;
+        self.context
+            .user_context_identity(user_context)
+            .ok_or(BrowserError::UnknownUserContext)
+    }
+
+    pub fn add_context_init_script(
+        &self,
+        user_context: &UserContextId,
+        source: String,
+    ) -> Result<InitScriptId, BrowserError> {
+        self.ensure_open()?;
+        self.context
+            .add_context_init_script(user_context, source)
+            .ok_or(BrowserError::UnknownUserContext)
+    }
+
+    pub fn remove_context_init_script(
+        &self,
+        user_context: &UserContextId,
+        id: InitScriptId,
+    ) -> Result<bool, BrowserError> {
+        self.ensure_open()?;
+        self.context
+            .remove_context_init_script(user_context, id)
+            .ok_or(BrowserError::UnknownUserContext)
     }
 
     pub async fn remove_user_context(&self, id: &UserContextId) -> Result<(), BrowserError> {
@@ -622,6 +669,21 @@ fn stopped() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "browser stopped")
 }
 
+// https://tc39.es/ecma262/#sec-parsetimezoneidentifier
+fn resolve_user_context_options(
+    options: UserContextOptions,
+) -> Result<ResolvedUserContextOptions, BrowserError> {
+    let time_zone = options
+        .time_zone
+        .map(|identifier| renderer::TimeZone::parse(&identifier))
+        .transpose()
+        .map_err(|_| BrowserError::InvalidTimeZone)?;
+    Ok(ResolvedUserContextOptions {
+        identity: options.identity,
+        time_zone,
+    })
+}
+
 #[derive(Debug)]
 pub enum BrowserOpenError {
     Profile(io::Error),
@@ -666,6 +728,7 @@ pub enum BrowserError {
     PersistFailed,
     TabIdExhausted,
     TooManyTabs,
+    InvalidTimeZone,
     Stopped,
 }
 
@@ -679,6 +742,7 @@ impl fmt::Display for BrowserError {
             Self::PersistFailed => formatter.write_str("storage state persistence failed"),
             Self::TabIdExhausted => formatter.write_str("tab identity space exhausted"),
             Self::TooManyTabs => formatter.write_str("script-created tab limit reached"),
+            Self::InvalidTimeZone => formatter.write_str("invalid time zone identifier"),
             Self::Stopped => formatter.write_str("browser stopped"),
         }
     }
@@ -688,6 +752,9 @@ impl std::error::Error for BrowserError {}
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, SystemTime};
@@ -696,10 +763,15 @@ mod tests {
     use tokio::sync::{broadcast, mpsc, watch};
     use webstorage::{StorageKey, StorageKind};
 
-    use super::{BrowserContext, BrowserError, BrowserHandle, Command, TabRegistry, UserContextId};
+    use super::{
+        Browser, BrowserContext, BrowserError, BrowserHandle, BrowserOptions, Command, TabRegistry,
+        UserContextId, UserContextOptions,
+    };
     use crate::actor::TabId;
     use crate::broadcast::ContextEvent;
+    use crate::carrier::{RendererCarrier, RendererLink};
     use crate::intercept::NetworkBroker;
+    use crate::profile::ProfilePersistence;
     use crate::profile::store::MemoryProfileStorage;
     use crate::prompt::PromptBroker;
     use crate::storage::{OriginStorage, StorageState};
@@ -928,5 +1000,81 @@ mod tests {
             *events.lock().expect("events"),
             vec![StorageKind::Local, StorageKind::Session]
         );
+    }
+
+    struct NoRenderer;
+
+    impl RendererCarrier for NoRenderer {
+        fn renderer_limit(&self) -> usize {
+            1
+        }
+
+        fn spawn(
+            &self,
+            _kill: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
+            Box::pin(async { Err(io::Error::other("no renderer in this test")) })
+        }
+    }
+
+    fn browser() -> Browser {
+        Browser::new(BrowserOptions {
+            persistence: ProfilePersistence::Memory,
+            transport: Arc::new(net::native_transport),
+            carrier: Arc::new(NoRenderer),
+            ..BrowserOptions::default()
+        })
+        .expect("test browser")
+    }
+
+    #[tokio::test]
+    async fn a_user_context_keeps_its_own_identity() {
+        let browser = browser();
+        let handle = browser.handle();
+        let base = handle.identity().clone();
+        let custom = net::ValidIdentity::parse_spec("context-agent/1.0").expect("identity");
+        let user_context = handle
+            .create_user_context_with(UserContextOptions {
+                identity: Some(custom.clone()),
+                time_zone: None,
+            })
+            .await
+            .expect("user context");
+
+        assert_eq!(
+            handle
+                .user_context_identity(&user_context)
+                .expect("context identity"),
+            custom
+        );
+        assert_eq!(
+            handle
+                .user_context_identity(&UserContextId::default_context())
+                .expect("default identity"),
+            base,
+            "creating a context does not change the default context"
+        );
+        browser.close().await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_time_zone_is_rejected_before_a_context_exists() {
+        let browser = browser();
+        let handle = browser.handle();
+        let before = handle.user_contexts().expect("contexts").len();
+        let result = handle
+            .create_user_context_with(UserContextOptions {
+                identity: None,
+                time_zone: Some("Mars/Olympus".to_owned()),
+            })
+            .await;
+
+        assert!(matches!(result, Err(BrowserError::InvalidTimeZone)));
+        assert_eq!(
+            handle.user_contexts().expect("contexts").len(),
+            before,
+            "the rejected context was never created"
+        );
+        browser.close().await.expect("close");
     }
 }

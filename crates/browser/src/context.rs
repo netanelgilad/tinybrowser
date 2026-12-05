@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -68,6 +68,72 @@ impl fmt::Display for UserContextId {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UserContextOptions {
+    pub identity: Option<net::ValidIdentity>,
+    pub time_zone: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResolvedUserContextOptions {
+    pub(crate) identity: Option<net::ValidIdentity>,
+    pub(crate) time_zone: Option<renderer::TimeZone>,
+}
+
+// https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-addScriptToEvaluateOnNewDocument
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InitScriptId(u64);
+
+impl InitScriptId {
+    const CONTEXT_BASE: u64 = 1 << 63;
+
+    fn context(raw: u64) -> Self {
+        Self(Self::CONTEXT_BASE | raw)
+    }
+
+    #[must_use]
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ContextInitScripts {
+    scripts: Mutex<Vec<(InitScriptId, String)>>,
+    next: AtomicU64,
+}
+
+impl ContextInitScripts {
+    pub(crate) fn add(&self, source: String) -> InitScriptId {
+        let id = InitScriptId::context(self.next.fetch_add(1, Ordering::Relaxed));
+        self.lock().push((id, source));
+        id
+    }
+
+    pub(crate) fn remove(&self, id: InitScriptId) -> bool {
+        let mut scripts = self.lock();
+        let before = scripts.len();
+        scripts.retain(|(script, _)| *script != id);
+        scripts.len() != before
+    }
+
+    pub(crate) fn compose(&self, tab_scripts: &[(u64, String)]) -> Vec<(u64, String)> {
+        let context_scripts = self.lock();
+        let mut mounted = Vec::with_capacity(context_scripts.len() + tab_scripts.len());
+        mounted.extend(
+            context_scripts
+                .iter()
+                .map(|(id, source)| (id.get(), source.clone())),
+        );
+        mounted.extend(tab_scripts.iter().cloned());
+        mounted
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(InitScriptId, String)>> {
+        self.scripts.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PartitionServices {
     pub(crate) cookies: Arc<CookieStore>,
@@ -75,11 +141,15 @@ pub(crate) struct PartitionServices {
     pub(crate) indexed_db: Arc<StorageAreas>,
     pub(crate) object_urls: Arc<webstorage::ObjectUrlStore<crate::wire::RendererAssignmentId>>,
     pub(crate) events: Arc<RendererEventHub>,
+    pub(crate) init_scripts: Arc<ContextInitScripts>,
 }
 
 struct StoragePartition {
     network: NetworkContext,
     services: PartitionServices,
+    identity: net::ValidIdentity,
+    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    time_zone: Option<renderer::TimeZone>,
 }
 
 pub(crate) struct BrowserContext {
@@ -111,6 +181,7 @@ impl BrowserContext {
             Arc::clone(&broker),
             UserContextId::default_context(),
         );
+        let identity = network.identity();
         let local_storage = Arc::new(StorageAreas::default());
         store.load_local_storage(&local_storage)?;
         let indexed_db = Arc::new(StorageAreas::default());
@@ -122,12 +193,15 @@ impl BrowserContext {
             broker,
             default_partition: Arc::new(StoragePartition {
                 network,
+                identity,
+                time_zone: None,
                 services: PartitionServices {
                     cookies,
                     local_storage,
                     indexed_db,
                     object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
                     events: Arc::new(RendererEventHub::default()),
+                    init_scripts: Arc::new(ContextInitScripts::default()),
                 },
             }),
             ephemeral: RwLock::new(HashMap::new()),
@@ -148,14 +222,23 @@ impl BrowserContext {
         }
     }
 
-    pub(crate) fn create_user_context(&self) -> UserContextId {
+    pub(crate) fn create_user_context(&self, options: ResolvedUserContextOptions) -> UserContextId {
         let raw = self.next_user_context.fetch_add(1, Ordering::Relaxed);
         let id = UserContextId(format!("user-context-{raw}"));
         let cookies = Arc::new(CookieStore::new(self.base_network.clock.clone()));
-        let mut options = self.base_network.clone();
-        options.cookie_jar = Some(cookies.jar());
-        let transport = (self.transport)(&options);
-        let network = NetworkContext::new(options, transport, Arc::clone(&self.broker), id.clone());
+        let identity = options
+            .identity
+            .unwrap_or_else(|| self.base_network.identity.clone());
+        let mut agent_options = self.base_network.clone();
+        agent_options.identity = identity.clone();
+        agent_options.cookie_jar = Some(cookies.jar());
+        let transport = (self.transport)(&agent_options);
+        let network = NetworkContext::new(
+            agent_options,
+            transport,
+            Arc::clone(&self.broker),
+            id.clone(),
+        );
         self.ephemeral
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -163,12 +246,15 @@ impl BrowserContext {
                 id.clone(),
                 Arc::new(StoragePartition {
                     network,
+                    identity,
+                    time_zone: options.time_zone,
                     services: PartitionServices {
                         cookies,
                         local_storage: Arc::new(StorageAreas::default()),
                         indexed_db: Arc::new(StorageAreas::default()),
                         object_urls: Arc::new(webstorage::ObjectUrlStore::default()),
                         events: Arc::new(RendererEventHub::default()),
+                        init_scripts: Arc::new(ContextInitScripts::default()),
                     },
                 }),
             );
@@ -213,6 +299,43 @@ impl BrowserContext {
     #[must_use]
     pub(crate) fn identity(&self) -> net::ValidIdentity {
         self.default_partition.network.identity()
+    }
+
+    #[must_use]
+    pub(crate) fn user_context_identity(
+        &self,
+        context: &UserContextId,
+    ) -> Option<net::ValidIdentity> {
+        self.partition(context)
+            .map(|partition| partition.identity.clone())
+    }
+
+    // https://tc39.es/ecma262/#sec-systemtimezoneidentifier
+    #[must_use]
+    pub(crate) fn user_context_time_zone(
+        &self,
+        context: &UserContextId,
+    ) -> Option<renderer::TimeZone> {
+        self.partition(context)
+            .and_then(|partition| partition.time_zone.clone())
+    }
+
+    pub(crate) fn add_context_init_script(
+        &self,
+        context: &UserContextId,
+        source: String,
+    ) -> Option<InitScriptId> {
+        self.partition(context)
+            .map(|partition| partition.services.init_scripts.add(source))
+    }
+
+    pub(crate) fn remove_context_init_script(
+        &self,
+        context: &UserContextId,
+        id: InitScriptId,
+    ) -> Option<bool> {
+        self.partition(context)
+            .map(|partition| partition.services.init_scripts.remove(id))
     }
 
     #[must_use]
@@ -341,5 +464,113 @@ impl BrowserContext {
         if let Some(partition) = self.partition(context) {
             crate::storage::broadcast_storage_change(&partition.services, origin, kind, change);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{BrowserContext, ContextInitScripts, ResolvedUserContextOptions, UserContextId};
+    use crate::intercept::NetworkBroker;
+    use crate::profile::store::MemoryProfileStorage;
+
+    fn context() -> BrowserContext {
+        BrowserContext::open(
+            Arc::new(MemoryProfileStorage),
+            net::AgentOptions::default(),
+            Arc::new(net::native_transport),
+            Arc::new(NetworkBroker::new()),
+        )
+        .expect("context")
+    }
+
+    fn identity(spec: &str) -> net::ValidIdentity {
+        net::ValidIdentity::parse_spec(spec).expect("valid identity")
+    }
+
+    #[test]
+    fn a_user_context_keeps_its_own_identity() {
+        let context = context();
+        let base = context.identity();
+        let custom = identity("context-agent/1.0");
+        let user_context = context.create_user_context(ResolvedUserContextOptions {
+            identity: Some(custom.clone()),
+            time_zone: None,
+        });
+
+        assert_eq!(
+            context.user_context_identity(&user_context),
+            Some(custom.clone()),
+            "the context uses the identity it was created with"
+        );
+        assert_eq!(
+            context
+                .tab_network(&user_context)
+                .expect("context network")
+                .identity(),
+            custom,
+            "the partition agent carries the context identity"
+        );
+        assert_eq!(
+            context.user_context_identity(&UserContextId::default_context()),
+            Some(base),
+            "the default context keeps the browser identity"
+        );
+    }
+
+    #[test]
+    fn a_user_context_keeps_its_default_time_zone() {
+        let context = context();
+        let zone = renderer::TimeZone::parse("Asia/Jakarta").expect("time zone");
+        let user_context = context.create_user_context(ResolvedUserContextOptions {
+            identity: None,
+            time_zone: Some(zone.clone()),
+        });
+
+        assert_eq!(context.user_context_time_zone(&user_context), Some(zone));
+        assert_eq!(
+            context.user_context_time_zone(&UserContextId::default_context()),
+            None,
+            "the default context keeps the host zone"
+        );
+    }
+
+    #[test]
+    fn context_init_scripts_precede_tab_scripts_and_remove_by_id() {
+        let scripts = ContextInitScripts::default();
+        let first = scripts.add("context-one".to_owned());
+        let second = scripts.add("context-two".to_owned());
+        let mounted = scripts.compose(&[(7, "tab".to_owned())]);
+
+        assert_eq!(
+            mounted,
+            vec![
+                (first.get(), "context-one".to_owned()),
+                (second.get(), "context-two".to_owned()),
+                (7, "tab".to_owned()),
+            ],
+            "context scripts run before the tab's own scripts"
+        );
+        assert!(scripts.remove(first));
+        assert!(
+            !scripts.remove(first),
+            "removing a missing script reports false"
+        );
+        assert_eq!(
+            scripts.compose(&[]),
+            vec![(second.get(), "context-two".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_missing_user_context_owns_no_identity_or_scripts() {
+        let context = context();
+        let missing = UserContextId::parse("missing").expect("name");
+        assert_eq!(context.user_context_identity(&missing), None);
+        assert_eq!(
+            context.add_context_init_script(&missing, "script".to_owned()),
+            None
+        );
     }
 }

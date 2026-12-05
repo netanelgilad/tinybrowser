@@ -201,6 +201,9 @@ enum Command {
         time_zone: Option<renderer::TimeZone>,
         reply: ReplySender<()>,
     },
+    Identity {
+        reply: ReplySender<net::ValidIdentity>,
+    },
     SetExtraHeaders {
         headers: Vec<(String, String)>,
         reply: ReplySender<()>,
@@ -522,6 +525,11 @@ impl TabHandle {
     ) -> Result<(), TabError> {
         self.ask(|reply| Command::SetTimeZone { time_zone, reply })
             .await
+    }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Emulation/#method-setUserAgentOverride
+    pub async fn identity(&self) -> Result<net::ValidIdentity, TabError> {
+        self.ask(|reply| Command::Identity { reply }).await
     }
 
     // https://chromedevtools.github.io/devtools-protocol/tot/Network/#method-setExtraHTTPHeaders
@@ -937,6 +945,10 @@ impl Tab {
         }
     }
 
+    fn init_scripts_for_mount(&self) -> Vec<(u64, String)> {
+        self.partition.init_scripts.compose(&self.init_scripts)
+    }
+
     async fn load_html(&mut self, html: &str) -> Result<(), TabError> {
         let url = self.document_url.clone();
         let site = Site::for_url(&url)
@@ -946,7 +958,7 @@ impl Tab {
             head: ResponseHead {
                 history: self.history.renderer_snapshot(),
                 viewport: Some(self.viewport),
-                init_scripts: self.init_scripts.clone(),
+                init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings.clone(),
                 ..ResponseHead::local(
                     url.clone(),
@@ -1363,7 +1375,7 @@ impl Tab {
             .take()
             .unwrap_or_else(|| blank_mount(self.current_tab_state()));
         mount.head.viewport = Some(self.viewport);
-        mount.head.init_scripts = self.init_scripts.clone();
+        mount.head.init_scripts = self.init_scripts_for_mount();
         mount.head.bindings = self.bindings.clone();
         let site = Site::for_url(&self.document_url)
             .or_else(|| self.site.clone())
@@ -1433,7 +1445,7 @@ impl Tab {
             head: ResponseHead {
                 history: history.renderer_snapshot(),
                 viewport: Some(self.viewport),
-                init_scripts: self.init_scripts.clone(),
+                init_scripts: self.init_scripts_for_mount(),
                 bindings: self.bindings.clone(),
                 ..ResponseHead::local(url.clone(), Some(content_type), None)
             },
@@ -1747,7 +1759,7 @@ impl Tab {
         let head = ResponseHead {
             history: history.renderer_snapshot(),
             viewport: Some(self.viewport),
-            init_scripts: self.init_scripts.clone(),
+            init_scripts: self.init_scripts_for_mount(),
             bindings: self.bindings.clone(),
             ..outcome.head
         };
@@ -2422,6 +2434,7 @@ impl Command {
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
             Command::AddInitScript { reply, .. } => reply.is_closed(),
+            Command::Identity { reply } => reply.is_closed(),
             Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
@@ -2479,6 +2492,7 @@ impl Command {
             Command::SetTimeZone { time_zone, reply } => {
                 answer(reply, set_time_zone(tab, time_zone).await);
             }
+            Command::Identity { reply } => answer(reply, Ok(tab.network.identity())),
             Command::SetExtraHeaders { headers, reply } => {
                 answer(reply, set_extra_headers(tab, &headers));
             }
