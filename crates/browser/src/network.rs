@@ -352,8 +352,9 @@ impl TabNetworkHandle {
         let started = Instant::now();
         let redacted = crate::actor::log_url(url);
         logging::trace!(target: "browser::net", "nav start {redacted}");
-        let deadline = started + dial::PAGE_FETCH_TIMEOUT;
-        let permits = Self::acquire(&self.permits.navigation, deadline).await?;
+        let deadline = self.dialer.agent().clock().monotonic() + dial::PAGE_FETCH_TIMEOUT;
+        let permits =
+            Self::acquire(&self.permits.navigation, started + dial::PAGE_FETCH_TIMEOUT).await?;
         let tab = self.tab_id();
         let mut request_meta = self.broker.is_active().then(|| RequestMeta {
             request_id: self.broker.next_request_id(),

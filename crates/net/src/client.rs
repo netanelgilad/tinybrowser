@@ -294,6 +294,12 @@ impl Agent {
         &self.identity
     }
 
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    #[must_use]
+    pub fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
     fn jar(&self) -> MutexGuard<'_, CookieJar> {
         self.jar.lock().unwrap_or_else(PoisonError::into_inner)
     }
