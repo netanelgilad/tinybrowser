@@ -18,8 +18,7 @@ pub mod wire_bytes;
 #[cfg(feature = "native")]
 pub use client::native_transport;
 pub use client::{
-    Agent, AgentOptions, Body, Clock, ClockSource, ManualClock, Request, RequestOverrides,
-    Response,
+    Agent, AgentOptions, Body, Clock, ClockSource, ManualClock, Request, RequestOverrides, Response,
 };
 pub use cookies::{
     CookieFilter, CookieJar, CookieOp, CookieRecord, CookieSameSite, DirectCookie, InitiatorKind,

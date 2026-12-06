@@ -51,11 +51,7 @@ pub struct Selection {
     pub exclude: Vec<String>,
 }
 
-pub fn select(
-    root: &Path,
-    paths: &[String],
-    selection: &Selection,
-) -> io::Result<Vec<TestCase>> {
+pub fn select(root: &Path, paths: &[String], selection: &Selection) -> io::Result<Vec<TestCase>> {
     let manifest = read_manifest(root)?;
     let mut selected: Vec<Item> = Vec::new();
     for kind in ["testharness", "crashtest", "reftest"] {
@@ -610,13 +606,9 @@ mod tests {
             1
         );
         assert_eq!(
-            select(
-                &root,
-                &["dom/nodes/multi.any.html".into()],
-                &all()
-            )
-            .expect("test URL")
-            .len(),
+            select(&root, &["dom/nodes/multi.any.html".into()], &all())
+                .expect("test URL")
+                .len(),
             1
         );
         let window = Selection {
@@ -633,8 +625,7 @@ mod tests {
             exclude: vec!["dom/nodes/multi.any.html".into()],
             ..all()
         };
-        let kept =
-            select(&root, &["dom/nodes".into()], &excluded).expect("excluded selection");
+        let kept = select(&root, &["dom/nodes".into()], &excluded).expect("excluded selection");
         assert!(
             kept.iter()
                 .all(|case| case.relative != "dom/nodes/multi.any.html")

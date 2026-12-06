@@ -422,11 +422,6 @@ impl Document {
         handling: crate::protocol::HistoryHandling,
     ) {
         self.apply_document_url_same_origin(&url);
-        self.history_updates.push(crate::document::HistoryUpdate {
-            url: url.clone(),
-            state: state.clone(),
-            handling,
-        });
         self.record_event(RendererEvent::Browser(BrowserEvent::HistoryUpdated {
             url,
             state,
@@ -445,11 +440,6 @@ impl Document {
         // https://drafts.csswg.org/selectors-4/#the-target-pseudo
         self.update_url_target();
         let url = url.to_string();
-        self.history_updates.push(crate::document::HistoryUpdate {
-            url: url.clone(),
-            state: "null".to_owned(),
-            handling,
-        });
         let length = self.world.borrow().doc().history.length;
         self.fire_js(|js| {
             js.restore_history(None, length)?;

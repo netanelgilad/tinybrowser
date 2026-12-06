@@ -1,6 +1,6 @@
 mod history;
 
-use self::history::{FrameHistoryEntry, SameDocumentEntry, StandaloneHistory};
+use self::history::FrameHistoryEntry;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -50,7 +50,6 @@ struct PendingWork {
     removed_containers: Vec<crate::dom::tree::NodeId>,
     navigations: Vec<(FrameId, FrameNavigation)>,
     traversals: Vec<(FrameId, i32)>,
-    history_updates: Vec<(FrameId, crate::document::HistoryUpdate)>,
     streams: Vec<(FrameId, bool)>,
     ran_scripts: bool,
 }
@@ -104,8 +103,6 @@ pub struct Engine {
     pending_events: Vec<(FrameId, BrowserEvent)>,
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
     deferred_events: Vec<(FrameId, BrowserEvent)>,
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#joint-session-history
-    joint_history: Option<StandaloneHistory>,
     js_waiters: Vec<JsWaiter>,
     // https://html.spec.whatwg.org/multipage/workers.html#shared-worker-creation-steps
     shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
@@ -199,7 +196,6 @@ impl Engine {
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
-            joint_history: None,
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
@@ -289,7 +285,6 @@ impl Engine {
             next_history_entry: 1,
             pending_events: Vec::new(),
             deferred_events: Vec::new(),
-            joint_history: None,
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
@@ -299,10 +294,6 @@ impl Engine {
     #[must_use]
     pub fn now(&self) -> Instant {
         self.runtime.now()
-    }
-
-    pub fn use_standalone_history(&mut self) {
-        self.joint_history = Some(StandaloneHistory::seed());
     }
 
     fn adopt_worker_requests(&mut self) -> bool {
@@ -800,17 +791,10 @@ impl Engine {
         let state = snapshot
             .then(|| self.frames.get(&frame).map(Document::local_document_state))
             .flatten();
-        let initial = navigation.is_none();
-        let entry = FrameHistoryEntry {
-            navigation,
-            state,
-            same_document: None,
-        };
-        let standalone = self.joint_history.is_some();
-        let pending = !standalone
-            && url
-                .as_ref()
-                .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
+        let entry = FrameHistoryEntry { navigation, state };
+        let pending = url
+            .as_ref()
+            .is_some_and(|url| matches!(url.scheme(), "http" | "https"));
         let entry_id = self.next_history_entry_id();
         if pending {
             self.pending_entries.insert(frame, (entry_id, entry));
@@ -833,72 +817,7 @@ impl Engine {
                 entry: entry_id,
             },
         };
-        if standalone {
-            let evicted = if let Some(joint) = self.joint_history.as_mut() {
-                if initial {
-                    joint.join(frame, entry_id);
-                    Vec::new()
-                } else if replace {
-                    joint.replace(frame, entry_id)
-                } else {
-                    joint.push(frame, entry_id)
-                }
-            } else {
-                Vec::new()
-            };
-            self.evict_history_entries(&evicted);
-            self.standalone_navigated(frame);
-        } else {
-            self.pending_events.push((frame, event));
-        }
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#getting-the-history-object-length-and-index
-    fn standalone_navigated(&mut self, frame: FrameId) {
-        let Some(snapshot) = self.standalone_snapshot(None) else {
-            return;
-        };
-        if let Some(document) = self.frames.get_mut(&frame) {
-            document.update_history_mirror(&snapshot);
-        }
-        self.sync_standalone_histories();
-    }
-
-    fn sync_standalone_histories(&mut self) {
-        let frames: Vec<FrameId> = self.frames.keys().copied().collect();
-        for frame in frames {
-            let Some(current) = self
-                .frames
-                .get(&frame)
-                .map(|document| document.world().borrow().doc().history.clone())
-            else {
-                continue;
-            };
-            let Some(joint) = self.joint_history.as_ref() else {
-                return;
-            };
-            if current.length == joint.steps.len() && current.index == joint.index {
-                continue;
-            }
-            let Some(snapshot) = self.standalone_snapshot(current.state) else {
-                continue;
-            };
-            if let Some(document) = self.frames.get_mut(&frame) {
-                document.update_history_mirror(&snapshot);
-            }
-        }
-    }
-
-    fn standalone_snapshot(
-        &self,
-        state: Option<String>,
-    ) -> Option<crate::protocol::HistorySnapshot> {
-        let joint = self.joint_history.as_ref()?;
-        Some(crate::protocol::HistorySnapshot {
-            length: joint.steps.len(),
-            index: joint.index,
-            state,
-        })
+        self.pending_events.push((frame, event));
     }
 
     fn set_frame_history(&mut self, frame: FrameId, history: &crate::protocol::HistorySnapshot) {
@@ -993,16 +912,6 @@ impl Engine {
             self.bindings.borrow_mut().clone_from(&mount.head.bindings);
             self.set_time_zone(mount.tab.time_zone.clone());
         }
-        let mut mounted = None;
-        if frame == FrameId::MAIN && self.joint_history.is_some() {
-            self.entry_cache.clear();
-            self.pending_entries.clear();
-            self.joint_history = Some(StandaloneHistory::seed());
-            let mut copy = mount.clone();
-            copy.head.history = self.standalone_snapshot(None).unwrap_or_default();
-            mounted = Some(copy);
-        }
-        let mount = mounted.as_ref().unwrap_or(mount);
         self.remove_descendants(frame);
         self.frame_mut(frame)?.mount(mount);
         self.reconcile_frames();
@@ -1378,14 +1287,6 @@ impl Engine {
         self.drain_ready_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET)
     }
 
-    // https://drafts.csswg.org/css-animations-1/#events
-    pub(crate) fn sample_animations(&mut self) {
-        self.runtime.advance_animation_time();
-        for document in self.frames.values_mut() {
-            document.sample_animations();
-        }
-    }
-
     #[must_use]
     pub fn drain_ready_until(&mut self, deadline: std::time::Instant) -> bool {
         self.drain_ready_slice(deadline, deadline)
@@ -1511,117 +1412,6 @@ impl Engine {
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    pub fn traverse_embedded_history(&mut self, frame: FrameId, delta: i32) {
-        let Some(joint) = self.joint_history.as_ref() else {
-            return;
-        };
-        // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-go
-        if delta == 0 {
-            let Some(entry_id) = joint.entry_at(joint.index, frame) else {
-                return;
-            };
-            let Some((url, same_document, state)) = self.embedded_entry(entry_id) else {
-                return;
-            };
-            let snapshot = self.standalone_snapshot(state).unwrap_or_default();
-            self.install_frame_history(frame, entry_id, &url, &snapshot, same_document, true);
-            return;
-        }
-        let Some(target) = joint.target(delta) else {
-            return;
-        };
-        let length = joint.steps.len();
-        let current_step = joint.index;
-        let target_entries = joint.steps[target].clone();
-        let current_entries = joint.steps[current_step].clone();
-        let moves: Vec<(FrameId, EntryId)> = self
-            .frames
-            .keys()
-            .copied()
-            .filter_map(|id| {
-                let current = current_entries.get(&id).copied();
-                let target_entry = target_entries.get(&id).copied()?;
-                (Some(target_entry) != current).then_some((id, target_entry))
-            })
-            .collect();
-        if moves.iter().any(|(frame, _)| *frame == FrameId::MAIN) {
-            return;
-        }
-        for (frame, entry_id) in moves {
-            let Some((url, same_document, state)) = self.embedded_entry(entry_id) else {
-                continue;
-            };
-            let snapshot = crate::protocol::HistorySnapshot {
-                length,
-                index: target,
-                state,
-            };
-            self.install_frame_history(frame, entry_id, &url, &snapshot, same_document, false);
-        }
-        if let Some(joint) = self.joint_history.as_mut() {
-            joint.index = target;
-        }
-        self.sync_standalone_histories();
-    }
-
-    fn embedded_entry(&self, entry_id: EntryId) -> Option<(String, bool, Option<String>)> {
-        let entry = self.entry_cache.get(&entry_id)?;
-        if let Some(entry) = &entry.same_document {
-            return Some((entry.url.clone(), true, Some(entry.state.clone())));
-        }
-        let url = entry
-            .navigation
-            .as_ref()
-            .map_or_else(String::new, |navigation| navigation.spec.clone());
-        Some((url, false, None))
-    }
-
-    fn apply_standalone_history_update(
-        &mut self,
-        frame: FrameId,
-        update: crate::document::HistoryUpdate,
-    ) {
-        use crate::protocol::HistoryHandling;
-        if self.joint_history.is_none() {
-            return;
-        }
-        let entry_id = self.next_history_entry_id();
-        let same_doc = SameDocumentEntry {
-            url: update.url,
-            state: update.state,
-        };
-        let evicted = match update.handling {
-            HistoryHandling::Push => {
-                if frame != FrameId::MAIN {
-                    self.entry_cache.insert(
-                        entry_id,
-                        FrameHistoryEntry {
-                            same_document: Some(same_doc),
-                            ..FrameHistoryEntry::default()
-                        },
-                    );
-                }
-                self.joint_history
-                    .as_mut()
-                    .map_or_default(|joint| joint.push(frame, entry_id))
-            }
-            HistoryHandling::Replace => {
-                if frame != FrameId::MAIN
-                    && let Some(active) = self
-                        .joint_history
-                        .as_ref()
-                        .and_then(|joint| joint.entry_at(joint.index, frame))
-                    && let Some(slot) = self.entry_cache.get_mut(&active)
-                {
-                    slot.same_document = Some(same_doc);
-                }
-                Vec::new()
-            }
-        };
-        self.evict_history_entries(&evicted);
-        self.sync_standalone_histories();
-    }
-
     pub fn traverse_frame_history(
         &mut self,
         frame: FrameId,
@@ -1764,7 +1554,6 @@ impl Engine {
             let workers = self.adopt_worker_requests();
             let adopted = self.adopt_pending_frames();
             self.sync_child_frame_viewports();
-            let standalone = self.joint_history.is_some();
             let removed = self.runtime.shared.lock().take_removed_frames();
             for (frame, container) in &removed {
                 if let Some(container) = container {
@@ -1776,21 +1565,14 @@ impl Engine {
                     .forget_frame_world(self.runtime.engine_id, *frame);
                 self.drop_frame_document(*frame);
                 self.pending_entries.remove(frame);
-                if let Some(joint) = self.joint_history.as_mut() {
-                    let evicted = joint.leave(*frame);
-                    self.evict_history_entries(&evicted);
-                }
-                if !standalone {
-                    self.pending_events
-                        .push((*frame, BrowserEvent::FrameRemoved));
-                }
+                self.pending_events
+                    .push((*frame, BrowserEvent::FrameRemoved));
                 self.runtime.services.frame_destroyed(*frame);
             }
             let PendingWork {
                 removed_containers,
                 navigations,
                 traversals,
-                history_updates,
                 streams,
                 ran_scripts,
             } = self.take_pending_work();
@@ -1801,32 +1583,19 @@ impl Engine {
                 || !removed_containers.is_empty()
                 || !navigations.is_empty()
                 || !traversals.is_empty()
-                || !history_updates.is_empty()
                 || !streams.is_empty()
                 || !deliveries.is_empty();
             for container in removed_containers {
                 self.remove_subtree(container);
             }
-            // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
-            if standalone {
-                for (frame, update) in history_updates {
-                    self.apply_standalone_history_update(frame, update);
-                }
-            }
             self.apply_navigations(navigations);
             // https://html.spec.whatwg.org/multipage/window-object.html#windowproxy-set
             let replayed = self.flush_pending_proxy_sets();
-            if standalone {
-                for (frame, delta) in traversals {
-                    self.traverse_embedded_history(frame, delta);
-                }
-            } else {
-                self.deferred_events.extend(
-                    traversals
-                        .into_iter()
-                        .map(|(frame, delta)| (frame, BrowserEvent::HistoryTraversal { delta })),
-                );
-            }
+            self.deferred_events.extend(
+                traversals
+                    .into_iter()
+                    .map(|(frame, delta)| (frame, BrowserEvent::HistoryTraversal { delta })),
+            );
             self.publish_streams(streams);
             self.apply_deliveries(deliveries);
             self.flush_embedder_csp();
@@ -1860,12 +1629,6 @@ impl Engine {
                     .take_frame_traversals()
                     .into_iter()
                     .map(|delta| (frame, delta)),
-            );
-            work.history_updates.extend(
-                document
-                    .take_history_updates()
-                    .into_iter()
-                    .map(|update| (frame, update)),
             );
             if let Some(closed) = document.take_stream_publish() {
                 work.streams.push((frame, closed));
@@ -1955,14 +1718,8 @@ impl Engine {
         }
         self.drop_frame_document(child);
         self.pending_entries.remove(&child);
-        if let Some(joint) = self.joint_history.as_mut() {
-            let evicted = joint.leave(child);
-            self.evict_history_entries(&evicted);
-        }
-        if self.joint_history.is_none() {
-            self.pending_events
-                .push((child, BrowserEvent::FrameRemoved));
-        }
+        self.pending_events
+            .push((child, BrowserEvent::FrameRemoved));
         self.runtime.services.frame_destroyed(child);
     }
 
@@ -3298,6 +3055,148 @@ mod messaging_tests {
         assert_eq!(sampled, "50px");
     }
 
+    #[test]
+    fn execute_interrupts_a_busy_loop_at_its_budget() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>timeout</title>",
+                ),
+            )
+            .expect("mount");
+        let result = engine.execute_remote_in(
+            FrameId::MAIN,
+            crate::ScriptSource::Page("while (true) {}"),
+            Some(std::time::Duration::from_millis(50)),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(crate::protocol::TabError::Script(
+                    crate::protocol::ScriptFailure::Interrupted
+                ))
+            ),
+            "expected Interrupted, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn execute_accepts_a_timeout_past_instant_range() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/",
+                    "<!doctype html><title>timeout</title>",
+                ),
+            )
+            .expect("mount");
+        let result = engine.execute_remote_in(
+            FrameId::MAIN,
+            crate::ScriptSource::Page("1 + 1"),
+            Some(std::time::Duration::from_millis(u64::MAX)),
+        );
+        assert_eq!(result, Ok(crate::RemoteValue::Number(2.0)));
+    }
+
+    #[test]
+    fn a_drain_advances_running_css_animations() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/animations",
+                    "<!doctype html><style>\
+                     @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
+                     #a { animation: fade 60ms linear forwards }\
+                     </style><div id=a></div><script>\
+                     window.__log = [];\
+                     const a = document.getElementById('a');\
+                     a.addEventListener('animationstart', () => __log.push('animationstart'));\
+                     a.addEventListener('animationend', () => __log.push('animationend'));\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        let _ = engine
+            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let before = engine
+            .eval_in(FrameId::MAIN, "__log.join(',')")
+            .expect("log");
+        assert!(
+            !before.contains("animationend"),
+            "event before a pump: {before}"
+        );
+        let _ = engine
+            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        assert_eq!(
+            engine
+                .eval_in(
+                    FrameId::MAIN,
+                    "getComputedStyle(document.getElementById('a')).opacity"
+                )
+                .expect("opacity"),
+            "0"
+        );
+        let after = engine
+            .eval_in(FrameId::MAIN, "__log.join(',')")
+            .expect("log");
+        assert!(after.contains("animationstart"), "missing start: {after}");
+        assert!(after.contains("animationend"), "missing end: {after}");
+    }
+
+    // https://drafts.csswg.org/css-animations-1/#interface-animationevent
+    // https://drafts.csswg.org/css-transitions-1/#interface-transitionevent
+    #[test]
+    fn css_animation_events_use_their_interface_prototype() {
+        let mut engine = engine();
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &mount(
+                    "https://example.test/event-interfaces",
+                    "<!doctype html><style>\
+                     @keyframes fade { from { opacity: 1 } to { opacity: 0 } }\
+                     #a { animation: fade 60ms linear forwards }\
+                     #b { opacity: 1; transition: opacity 60ms linear }\
+                     </style><div id=a></div><div id=b></div><script>\
+                     window.__events = [];\
+                     const record = name => event => __events.push(name + ':' + (\
+                         event instanceof AnimationEvent ? 'AnimationEvent' :\
+                         event instanceof TransitionEvent ? 'TransitionEvent' :\
+                         event.constructor.name));\
+                     const a = document.getElementById('a');\
+                     const b = document.getElementById('b');\
+                     a.addEventListener('animationstart', record('animationstart'));\
+                     b.addEventListener('transitionrun', record('transitionrun'));\
+                     getComputedStyle(b).opacity;\
+                     b.style.opacity = '0';\
+                     </script>",
+                ),
+            )
+            .expect("mount");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let _ = engine
+            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        let events = engine
+            .eval_in(FrameId::MAIN, "__events.join(',')")
+            .expect("events");
+        assert!(
+            events.contains("animationstart:AnimationEvent"),
+            "animation event interface: {events}"
+        );
+        assert!(
+            events.contains("transitionrun:TransitionEvent"),
+            "transition event interface: {events}"
+        );
+    }
+
     // https://w3c.github.io/IndexedDB/#dom-windoworworkerglobalscope-indexeddb
     // https://w3c.github.io/IndexedDB/#compare-two-keys
     #[test]
@@ -3956,49 +3855,6 @@ mod messaging_tests {
                 .expect("hits"),
             "1",
             "`/` must resolve to the sender's origin, and a document is same origin with itself"
-        );
-    }
-
-    // https://html.spec.whatwg.org/multipage/browsing-the-web.html#traverse-the-history-by-a-delta
-    #[test]
-    fn a_standalone_main_step_restores_a_child_entry() {
-        let mut engine = engine();
-        engine.use_standalone_history();
-        engine
-            .mount_frame(
-                FrameId::MAIN,
-                &mount(
-                    "https://example.test/",
-                    "<!doctype html><iframe srcdoc=\"<p>one</p>\"></iframe>",
-                ),
-            )
-            .expect("mount");
-        let _ready = engine.drain_ready();
-        engine
-            .eval_in(
-                FrameId::MAIN,
-                "document.querySelector('iframe').srcdoc = '<p>two</p>'",
-            )
-            .expect("second load");
-        let _ready = engine.drain_ready();
-        let body = |engine: &mut Engine| {
-            engine
-                .eval_in(
-                    FrameId::MAIN,
-                    "document.querySelector('iframe').contentDocument.body.innerHTML",
-                )
-                .expect("child body")
-        };
-        assert_eq!(body(&mut engine), "<p>two</p>");
-        engine.traverse_embedded_history(FrameId::MAIN, -1);
-        let _ready = engine.drain_ready();
-        assert_eq!(body(&mut engine), "<p>one</p>");
-        assert_eq!(
-            engine
-                .eval_in(FrameId::MAIN, "String(history.length)")
-                .expect("length"),
-            "2",
-            "the mirror counts joint steps, not one frame's entries"
         );
     }
 

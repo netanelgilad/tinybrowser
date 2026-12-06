@@ -127,8 +127,7 @@ impl ManualClock {
     }
 
     fn elapsed(&self) -> Duration {
-        // Between virtual jumps the clock advances with real time, so
-        // performance.now and Date keep moving while a turn executes.
+        // https://w3c.github.io/hr-time/#dfn-monotonic-clock — between virtual jumps the clock advances with real time, so performance.now and Date keep moving during a turn.
         self.monotonic_base.elapsed()
             + Duration::from_nanos(self.offset_nanos.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -2440,8 +2439,7 @@ mod manual_clock_tests {
         );
         clock.advance(Duration::from_secs(2));
         assert!(
-            clock.monotonic().saturating_duration_since(monotonic_start)
-                >= Duration::from_secs(2),
+            clock.monotonic().saturating_duration_since(monotonic_start) >= Duration::from_secs(2),
             "a virtual jump adds to the real elapsed time"
         );
     }

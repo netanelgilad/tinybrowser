@@ -302,7 +302,7 @@ fn run_pending(
             std::process::exit(2);
         }
     };
-    if renderer::Fonts::default().register_font(ahem.clone()) == 0 {
+    if renderer::Fonts::default().register_font(ahem) == 0 {
         eprintln!("wpt-harness: fonts/Ahem.ttf contains no font family");
         std::process::exit(2);
     }
@@ -326,60 +326,17 @@ fn run_pending(
                 std::process::exit(3);
             }
         });
-        for worker in 0..workers {
-            let sender = sender.clone();
-            let next = &next;
-            let watchdog = &watchdog;
-            scope.spawn(move || {
-                let virtual_time = options.clock == Clock::Paused;
-                let make_session = || {
-                    engine::Session::new(
-                        &options.root,
-                        options.content_types.clone(),
-                        options.budgets,
-                        options.sidecar,
-                        virtual_time,
-                    )
-                };
-                let mut session = make_session();
-                while let Some(&index) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let case = &cases[index];
-                    if let Some(journal) = journal {
-                        journal.start(&case.id());
-                    }
-                    watchdog.enter(worker, index, options.budgets.for_case(case));
-                    let started = Instant::now();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        session.run(case)
-                    }));
-                    let outcome = match result {
-                        Ok(outcome) => outcome,
-                        Err(_) => {
-                            // A panic must not unwind the browser's runtime: leak the
-                            // half-used session and give the worker a fresh one.
-                            Box::leak(Box::new(session));
-                            session = make_session();
-                            Outcome {
-                                id: case.id(),
-                                kind: case.kind,
-                                status: engine::Status::Error,
-                                message: Some("engine panicked".into()),
-                                subtests: Vec::new(),
-                                duration: started.elapsed(),
-                            }
-                        }
-                    };
-                    watchdog.leave(worker);
-                    let outcome = reported(&outcome);
-                    if let Some(journal) = journal {
-                        journal.finish(&outcome);
-                    }
-                    if sender.send((index, outcome)).is_err() {
-                        break;
-                    }
-                }
-                session.close();
-            });
+        for slot in 0..workers {
+            let worker = Worker {
+                options,
+                cases,
+                pending,
+                journal,
+                watchdog: &watchdog,
+                next: &next,
+                queue: sender.clone(),
+            };
+            scope.spawn(move || worker.run(slot));
         }
         drop(sender);
         for (index, outcome) in receiver {
@@ -387,6 +344,67 @@ fn run_pending(
         }
         done.store(true, Ordering::Relaxed);
     });
+}
+
+struct Worker<'a> {
+    options: &'a Options,
+    cases: &'a [TestCase],
+    pending: &'a [usize],
+    journal: Option<&'a journal::Journal>,
+    watchdog: &'a watchdog::Watchdog,
+    next: &'a AtomicUsize,
+    queue: mpsc::Sender<(usize, wpt_report::Outcome)>,
+}
+
+impl Worker<'_> {
+    fn run(&self, slot: usize) {
+        let virtual_time = self.options.clock == Clock::Paused;
+        let make_session = || {
+            engine::Session::new(
+                &self.options.root,
+                self.options.content_types.clone(),
+                self.options.budgets,
+                self.options.sidecar,
+                virtual_time,
+            )
+        };
+        let mut session = make_session();
+        while let Some(&index) = self.pending.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            let case = &self.cases[index];
+            if let Some(journal) = self.journal {
+                journal.start(&case.id());
+            }
+            self.watchdog
+                .enter(slot, index, self.options.budgets.for_case(case));
+            let started = Instant::now();
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.run(case)));
+            let outcome = if let Ok(outcome) = result {
+                outcome
+            } else {
+                // https://doc.rust-lang.org/std/panic/fn.catch_unwind.html — a caught panic leaves the session unusable, so leak it and give the worker a fresh one.
+                Box::leak(Box::new(session));
+                session = make_session();
+                Outcome {
+                    id: case.id(),
+                    kind: case.kind,
+                    status: engine::Status::Error,
+                    message: Some("engine panicked".into()),
+                    subtests: Vec::new(),
+                    duration: started.elapsed(),
+                }
+            };
+            self.watchdog.leave(slot);
+            let outcome = reported(&outcome);
+            if let Some(journal) = self.journal {
+                journal.finish(&outcome);
+            }
+            if self.queue.send((index, outcome)).is_err() {
+                break;
+            }
+        }
+        session.close();
+    }
 }
 
 fn reported(outcome: &Outcome) -> wpt_report::Outcome {

@@ -41,9 +41,7 @@ impl EmbeddedCarrier {
         }
     }
 
-    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-    // An embedding host that drives the clock itself has to regain control
-    // before one page turn ends; cap a single script turn at that host's budget.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock must regain control between page turns.
     #[must_use]
     pub const fn with_turn_budget(mut self, turn_budget: std::time::Duration) -> Self {
         self.turn_budget = turn_budget;
@@ -82,22 +80,21 @@ impl RendererCarrier for EmbeddedCarrier {
             let (broken, broken_rx) = watch::channel(false);
             let (services, services_rx) = tokio::sync::oneshot::channel();
             let stop = Arc::new(Stop::new());
-            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
-            // A renderer reads a response body synchronously. On wasm the
-            // component pumps one executor, so the renderer shares the
-            // browser's thread; native gives each renderer its own thread and
-            // runtime so the browser keeps streaming while the renderer waits.
+            // https://fetch.spec.whatwg.org/#concept-stream — a renderer reads a body synchronously, so native gives it its own thread while the browser keeps streaming.
             #[cfg(target_family = "wasm")]
-            let task = rt::spawn_local(drive(
-                to_renderer_rx,
-                from_renderer_tx,
-                services_rx,
-                stop,
-                Arc::new(Notify::new()),
-                kill,
-                broken,
-                turn_budget,
-            ));
+            let task = rt::spawn_local(
+                Drive {
+                    inbox: to_renderer_rx,
+                    from_renderer: from_renderer_tx,
+                    services: services_rx,
+                    stop,
+                    wake: Arc::new(Notify::new()),
+                    kill,
+                    broken,
+                    turn_budget,
+                }
+                .run(),
+            );
             #[cfg(not(target_family = "wasm"))]
             let task = {
                 let (exited, exit) = tokio::sync::oneshot::channel();
@@ -113,16 +110,21 @@ impl RendererCarrier for EmbeddedCarrier {
                             return;
                         };
                         let local = tokio::task::LocalSet::new();
-                        runtime.block_on(local.run_until(drive(
-                            to_renderer_rx,
-                            from_renderer_tx,
-                            services_rx,
-                            stop,
-                            Arc::new(Notify::new()),
-                            kill,
-                            broken,
-                            turn_budget,
-                        )));
+                        runtime.block_on(
+                            local.run_until(
+                                Drive {
+                                    inbox: to_renderer_rx,
+                                    from_renderer: from_renderer_tx,
+                                    services: services_rx,
+                                    stop,
+                                    wake: Arc::new(Notify::new()),
+                                    kill,
+                                    broken,
+                                    turn_budget,
+                                }
+                                .run(),
+                            ),
+                        );
                         let _ = exited.send(());
                     })
                     .map_err(io::Error::other)?;
@@ -242,78 +244,92 @@ impl HostClient for EmbeddedClient {
     }
 }
 
-async fn drive(
-    mut inbox: exchange::Receiver<ToRenderer>,
+struct Drive {
+    inbox: exchange::Receiver<ToRenderer>,
     from_renderer: exchange::Sender<FromRenderer>,
     services: tokio::sync::oneshot::Receiver<Arc<dyn SyncServiceHost>>,
     stop: Arc<Stop>,
     wake: Arc<Notify>,
-    mut kill: watch::Receiver<bool>,
+    kill: watch::Receiver<bool>,
     broken: watch::Sender<bool>,
     turn_budget: std::time::Duration,
-) {
-    let Ok(services) = services.await else {
-        let _ = broken.send(true);
-        return;
-    };
-    let client = Arc::new(EmbeddedClient {
-        inner: Arc::new(ClientInner {
-            from_renderer: from_renderer.clone(),
+}
+
+impl Drive {
+    async fn run(self) {
+        let Self {
+            inbox,
+            from_renderer,
             services,
-            pending: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(1),
-        }),
-    });
-    let mut session = Session::new(
-        Arc::clone(&stop),
-        Arc::clone(&wake),
-        Arc::clone(&client) as Arc<dyn HostClient>,
-    )
-    .with_turn_budget(turn_budget);
-    let mut out = |message| from_renderer.try_send(message).is_ok();
-    let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
-    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-    let manual = client.clock().is_manual();
-    loop {
-        if stop.is_set() || *kill.borrow() {
-            stop.request();
-            break;
-        }
-        let pumped = session.pump(Instant::now(), &mut out);
-        if pumped.failed {
-            stop.request();
-            break;
-        }
-        let alive = if pumped.ran {
-            // A busy page keeps `pumped.ran` true forever. Yield so timers, host
-            // commands, and the clock driver get a turn between page slices.
-            tokio::task::yield_now().await;
-            match poll_frame(&mut inbox, &mut kill).await {
-                Polled::Frame(Some(frame)) => route(frame, &mut session, &client, &mut out),
-                Polled::Frame(None) | Polled::Killed => false,
-                Polled::Empty => true,
-            }
-        } else {
-            let deadline = pumped.next_deadline;
-            tokio::select! {
-                biased;
-                () = wait_signal(&mut kill) => false,
-                received = inbox.recv() => match received {
-                    Some(frame) => route(frame, &mut session, &client, &mut out),
-                    None => false,
-                },
-                () = wake.notified() => true,
-                () = wait_for_deadline(deadline, manual) => true,
-            }
+            stop,
+            wake,
+            mut kill,
+            broken,
+            turn_budget,
+        } = self;
+        let mut inbox = inbox;
+        let Ok(services) = services.await else {
+            let _ = broken.send(true);
+            return;
         };
-        if !alive {
-            stop.request();
-            break;
+        let client = Arc::new(EmbeddedClient {
+            inner: Arc::new(ClientInner {
+                from_renderer: from_renderer.clone(),
+                services,
+                pending: Mutex::new(HashMap::new()),
+                next: AtomicU64::new(1),
+            }),
+        });
+        let mut session = Session::new(
+            Arc::clone(&stop),
+            Arc::clone(&wake),
+            Arc::clone(&client) as Arc<dyn HostClient>,
+        )
+        .with_turn_budget(turn_budget);
+        let mut out = |message| from_renderer.try_send(message).is_ok();
+        let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
+        // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+        let manual = client.clock().is_manual();
+        loop {
+            if stop.is_set() || *kill.borrow() {
+                stop.request();
+                break;
+            }
+            let pumped = session.pump(Instant::now(), &mut out);
+            if pumped.failed {
+                stop.request();
+                break;
+            }
+            let alive = if pumped.ran {
+                // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a busy page must yield between slices so timers, host commands and the clock driver run.
+                tokio::task::yield_now().await;
+                match poll_frame(&mut inbox, &mut kill).await {
+                    Polled::Frame(Some(frame)) => route(frame, &mut session, &client, &mut out),
+                    Polled::Frame(None) | Polled::Killed => false,
+                    Polled::Empty => true,
+                }
+            } else {
+                let deadline = pumped.next_deadline;
+                tokio::select! {
+                    biased;
+                    () = wait_signal(&mut kill) => false,
+                    received = inbox.recv() => match received {
+                        Some(frame) => route(frame, &mut session, &client, &mut out),
+                        None => false,
+                    },
+                    () = wake.notified() => true,
+                    () = wait_for_deadline(deadline, manual) => true,
+                }
+            };
+            if !alive {
+                stop.request();
+                break;
+            }
         }
+        session.shutdown();
+        client.inner.close();
+        let _ = broken.send(true);
     }
-    session.shutdown();
-    client.inner.close();
-    let _ = broken.send(true);
 }
 
 fn route(
@@ -362,8 +378,7 @@ async fn wait_signal(signal: &mut watch::Receiver<bool>) {
 
 async fn wait_for_deadline(deadline: Option<Instant>, manual: bool) {
     if manual {
-        // The paused clock is advanced by its driver, which pokes the session.
-        // Sleeping until a manual deadline would wait it out on the wall clock.
+        // https://w3c.github.io/hr-time/#dfn-monotonic-clock — only the manual clock's driver moves virtual time, so sleeping on it would wait out the wall clock.
         std::future::pending::<()>().await;
         return;
     }

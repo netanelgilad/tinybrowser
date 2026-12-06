@@ -102,7 +102,7 @@ const REPORT: &str = r#"
 })();
 "#;
 
-const TESTDRIVER_VENDOR: &str = r#"
+const TESTDRIVER_VENDOR: &str = r"
 (function () {
   const internal = window.test_driver_internal = window.test_driver_internal || {};
   const pairs = () => String(document.cookie || '')
@@ -125,7 +125,7 @@ const TESTDRIVER_VENDOR: &str = r#"
     }
   };
 })();
-"#;
+";
 
 #[derive(Debug)]
 enum Unserved {

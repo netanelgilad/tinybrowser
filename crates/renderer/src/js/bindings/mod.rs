@@ -3627,24 +3627,34 @@ mod realm_tests {
     #[test]
     fn embedded_yield_is_an_immediate_step() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
-        let mut renderer = crate::EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        let mut engine = crate::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
         let html = "<script>globalThis.__n = 0; for (let i = 0; i < 4; i++) setTimeout(() => { globalThis.__n++; for (;;) {} }, 0);</script>";
-        renderer
-            .mount_for_test(&crate::protocol::Mount {
-                head: crate::protocol::ResponseHead::local(
-                    "https://example.test/".parse().expect("URL"),
-                    Some("text/html".into()),
-                    None,
-                ),
-                tab: crate::protocol::TabState::default(),
-                body: html.as_bytes().to_vec(),
-            })
+        engine
+            .mount_frame(
+                FrameId::MAIN,
+                &crate::protocol::Mount {
+                    head: crate::protocol::ResponseHead::local(
+                        "https://example.test/".parse().expect("URL"),
+                        Some("text/html".into()),
+                        None,
+                    ),
+                    tab: crate::protocol::TabState::default(),
+                    body: html.as_bytes().to_vec(),
+                },
+            )
             .expect("mount");
-        let yielded = renderer.drain_for(std::time::Duration::from_millis(400));
+        let yielded = engine
+            .drain_ready_until(std::time::Instant::now() + std::time::Duration::from_millis(400));
         assert!(yielded, "ready work stays queued");
-        let delay = renderer.time_until_deadline();
-        assert_eq!(delay, Some(std::time::Duration::ZERO));
-        let count = renderer.eval("String(globalThis.__n)").expect("counter");
+        assert!(engine.has_ready_work(), "ready work is still queued");
+        let count = engine
+            .eval_in(FrameId::MAIN, "String(globalThis.__n)")
+            .expect("counter");
         assert_eq!(count, "1");
     }
 
@@ -4017,7 +4027,12 @@ mod realm_tests {
     #[test]
     fn embedded_browser_script_dispatches_trusted_input() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
-        let mut embedded = crate::EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        let mut engine = crate::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
                 url::Url::parse("https://example.test/").expect("url"),
@@ -4034,23 +4049,33 @@ mod realm_tests {
                     </script></body>"
                 .to_vec(),
         };
-        embedded.mount(&mount).expect("mount");
-        let _frame = embedded
-            .render(&crate::ScreenshotRequest {
-                viewport_width: 300,
-                viewport_height: 200,
-                clip: None,
-                format: crate::ScreenshotFormat::Png,
-                omit_background: false,
-            })
+        engine.mount_frame(FrameId::MAIN, &mount).expect("mount");
+        let _ =
+            engine.drain_ready_until(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let _frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 300,
+                    viewport_height: 200,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
             .expect("render");
-        embedded
-            .execute_browser(
-                r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                ),
                 None,
             )
             .expect("input");
-        let log = embedded.eval("window.__log.join(',')").expect("eval");
+        let log = engine
+            .eval_in(FrameId::MAIN, "window.__log.join(',')")
+            .expect("eval");
         assert_eq!(log, "pd:true,ck:true");
     }
 
@@ -4058,7 +4083,12 @@ mod realm_tests {
     #[test]
     fn a_canceled_pointerdown_suppresses_compatibility_mouse_events_but_not_click() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
-        let mut embedded = crate::EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        let mut engine = crate::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
                 url::Url::parse("https://example.test/").expect("url"),
@@ -4085,38 +4115,53 @@ mod realm_tests {
                     </script></body>"
                 .to_vec(),
         };
-        embedded.mount(&mount).expect("mount");
-        let _frame = embedded
-            .render(&crate::ScreenshotRequest {
-                viewport_width: 300,
-                viewport_height: 200,
-                clip: None,
-                format: crate::ScreenshotFormat::Png,
-                omit_background: false,
-            })
+        engine.mount_frame(FrameId::MAIN, &mount).expect("mount");
+        let _ =
+            engine.drain_ready_until(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let _frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 300,
+                    viewport_height: 200,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
             .expect("render");
-        embedded
-            .execute_browser(
-                r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                ),
                 None,
             )
             .expect("input");
         assert_eq!(
-            embedded.eval("window.__log.join(',')").expect("eval"),
+            engine
+                .eval_in(FrameId::MAIN, "window.__log.join(',')")
+                .expect("eval"),
             "pm,mm,pd:PointerEvent:1:mouse,pu,ck:true:1:mouse"
         );
 
-        embedded
-            .eval("window.__log = []; window.__cancel = false;")
+        engine
+            .eval_in(FrameId::MAIN, "window.__log = []; window.__cancel = false;")
             .expect("reset");
-        embedded
-            .execute_browser(
-                r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+        engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    r#"(function(){return host.__tbWebDriverActions([{"type":"pointer","id":"mouse","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerMove","origin":"viewport","x":20,"y":20},{"type":"pointerDown","button":0},{"type":"pointerUp","button":0}]}]);})()"#,
+                ),
                 None,
             )
             .expect("input");
         assert_eq!(
-            embedded.eval("window.__log.join(',')").expect("eval"),
+            engine
+                .eval_in(FrameId::MAIN, "window.__log.join(',')")
+                .expect("eval"),
             "pm,mm,pd:PointerEvent:1:mouse,md,pu,mu,ck:true:1:mouse"
         );
     }
@@ -4125,7 +4170,12 @@ mod realm_tests {
     #[test]
     fn element_click_uses_the_shared_pointer_pipeline() {
         let services: Arc<dyn BrowserServices> = Arc::new(NullServices::default());
-        let mut embedded = crate::EmbeddedRenderer::new(services, net::ValidIdentity::default());
+        let mut engine = crate::Engine::new(
+            services,
+            Arc::new(Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
         let mount = crate::Mount {
             head: crate::ResponseHead::local(
                 url::Url::parse("https://example.test/").expect("url"),
@@ -4148,25 +4198,35 @@ mod realm_tests {
                     </script></body>"
                 .to_vec(),
         };
-        embedded.mount(&mount).expect("mount");
-        let _frame = embedded
-            .render(&crate::ScreenshotRequest {
-                viewport_width: 300,
-                viewport_height: 200,
-                clip: None,
-                format: crate::ScreenshotFormat::Png,
-                omit_background: false,
-            })
+        engine.mount_frame(FrameId::MAIN, &mount).expect("mount");
+        let _ =
+            engine.drain_ready_until(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        let _frame = engine
+            .render_frame(
+                FrameId::MAIN,
+                &crate::ScreenshotRequest {
+                    viewport_width: 300,
+                    viewport_height: 200,
+                    clip: None,
+                    format: crate::ScreenshotFormat::Png,
+                    omit_background: false,
+                },
+            )
             .expect("render");
-        let result = embedded
-            .execute_browser(
-                "host.__tbWebDriverElementClick(document.getElementById('b'))",
+        let result = engine
+            .execute_remote_in(
+                FrameId::MAIN,
+                crate::ScriptSource::Browser(
+                    "host.__tbWebDriverElementClick(document.getElementById('b'))",
+                ),
                 None,
             )
             .expect("click");
         assert_eq!(result, crate::RemoteValue::String("ok".into()));
         assert_eq!(
-            embedded.eval("window.__log.join(',')").expect("eval"),
+            engine
+                .eval_in(FrameId::MAIN, "window.__log.join(',')")
+                .expect("eval"),
             "pd:1:mouse:true,md,pu,mu,ck:true:1:mouse"
         );
     }

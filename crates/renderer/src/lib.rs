@@ -2,12 +2,10 @@ use std::sync::Arc;
 
 pub use ::dom::dom;
 pub use ::dom::{
-    DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, ScheduleState, csp,
-    css, documents, dom_string, html_parse, integrity_verifies, names, parse_html, protocol, sniff,
-    xml,
+    DocumentLoadState, INVALID_BASE_URL, Parsed, ReadyState, RedirectGate, ScheduleState, csp, css,
+    documents, dom_string, html_parse, integrity_verifies, names, parse_html, protocol, sniff, xml,
 };
 mod document;
-mod embedded;
 mod engine;
 mod js;
 mod messaging;
@@ -22,7 +20,6 @@ mod timers;
 mod window_features;
 mod worker;
 
-pub use embedded::EmbeddedRenderer;
 pub use engine::{DEFAULT_VIEWPORT, Engine, EngineGroup, decode_data_url, decode_data_url_bounded};
 pub use render::RgbaImage;
 

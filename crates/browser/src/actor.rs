@@ -2624,6 +2624,20 @@ impl Command {
     async fn serve(self, ctx: ServeContext<'_>) -> TabOutcome {
         let ServeContext { tab, waiters, id } = ctx;
         match self {
+            // https://w3c.github.io/webdriver/#executing-script — a waiter outlives this command, so it is registered before the loop resumes.
+            Command::RunUntilLoadTimeout { timeout, reply } => {
+                return retained(retain_load_waiter(waiters, id, timeout, reply));
+            }
+            Command::RunUntilJsTrue {
+                frame,
+                source,
+                timeout,
+                reply,
+            } => {
+                return retained(
+                    serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await,
+                );
+            }
             Command::LoadHtml { html, reply } => answer(reply, tab.load_html(&html).await),
             Command::LoadHtmlAt { url, html, reply } => {
                 answer(reply, tab.load_html_at(url, html).await);
@@ -2674,12 +2688,8 @@ impl Command {
                 answer(reply, set_extra_headers(tab, &headers));
             }
             Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
-            Command::ContentSize { frame, reply } => {
-                serve_content_size(tab, frame, reply).await;
-            }
-            Command::ScheduleState { reply } => {
-                serve_schedule_state(tab, reply).await;
-            }
+            Command::ContentSize { frame, reply } => serve_content_size(tab, frame, reply).await,
+            Command::ScheduleState { reply } => serve_schedule_state(tab, reply).await,
             Command::Dom {
                 frame,
                 request,
@@ -2693,21 +2703,6 @@ impl Command {
             Command::Render { frame, reply } => answer(reply, render_frame(tab, frame).await),
             Command::DocumentGeneration { frame, reply } => {
                 serve_document_generation(tab, frame, reply).await;
-            }
-            Command::RunUntilLoadTimeout { timeout, reply } => {
-                if retain_load_waiter(waiters, id, timeout, reply) {
-                    return TabOutcome::Retained;
-                }
-            }
-            Command::RunUntilJsTrue {
-                frame,
-                source,
-                timeout,
-                reply,
-            } => {
-                if serve_js_waiter(tab, waiters, id, frame, source, timeout, reply).await {
-                    return TabOutcome::Retained;
-                }
             }
             Command::Inspect(inspect) => inspect.serve(tab).await,
             Command::AdoptRenderer {
@@ -3034,6 +3029,14 @@ async fn serve_js_waiter(
             let _result = reply.send(Err(error));
             false
         }
+    }
+}
+
+const fn retained(retained: bool) -> TabOutcome {
+    if retained {
+        TabOutcome::Retained
+    } else {
+        TabOutcome::Continue
     }
 }
 

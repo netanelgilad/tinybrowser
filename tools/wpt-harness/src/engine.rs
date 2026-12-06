@@ -136,16 +136,11 @@ impl Session {
 
     fn launch(&self) -> Result<Engine, Failure> {
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
-        let manual = self
-            .virtual_time
-            .then(|| Arc::new(net::ManualClock::new()));
+        let manual = self.virtual_time.then(|| Arc::new(net::ManualClock::new()));
         let clock = manual.as_ref().map_or_else(net::Clock::default, |manual| {
             net::Clock::new(Arc::clone(manual))
         });
-        let origin = Arc::new(Origin::new(
-            self.root.clone(),
-            self.content_types.clone(),
-        ));
+        let origin = Arc::new(Origin::new(self.root.clone(), self.content_types.clone()));
         let transport: Arc<dyn net::Transport> =
             Arc::new(FrameTransport::new(origin, self.sidecar));
         let factory: TransportFactory = Arc::new(move |_options| Arc::clone(&transport));
@@ -234,9 +229,7 @@ impl Engine {
                 result = result.and(Err(Failure::Error(format!("close tab: {error}"))));
             }
             if let Err(error) = handle.remove_user_context(&context).await {
-                result = result.and(Err(Failure::Error(format!(
-                    "remove user context: {error}"
-                ))));
+                result = result.and(Err(Failure::Error(format!("remove user context: {error}"))));
             }
             result
         }))
@@ -279,11 +272,7 @@ impl Run {
 }
 
 fn target_url(relative: &str) -> Url {
-    Url::parse(&format!(
-        "{}{relative}",
-        services::base_for(relative)
-    ))
-    .expect("a WPT test URL")
+    Url::parse(&format!("{}{relative}", services::base_for(relative))).expect("a WPT test URL")
 }
 
 struct Completed {
@@ -470,9 +459,9 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
             continue;
         }
         let waiting = run
-            .within(tab.evaluate(
-                "String(document.documentElement.classList.contains('reftest-wait'))",
-            ))
+            .within(
+                tab.evaluate("String(document.documentElement.classList.contains('reftest-wait'))"),
+            )
             .await?;
         if waiting != "true" {
             if frames_left > 0 && has_pending_frame_callbacks(tab, run).await {

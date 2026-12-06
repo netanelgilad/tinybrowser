@@ -1069,8 +1069,7 @@ fn sync_dial_read(
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServiceReply {
-    // An embedded renderer asks for the body on its own thread while the
-    // browser runtime keeps the stream producer running on another.
+    // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running.
     let result = pollster::block_on(authority.network.read_stream(assignment, id))
         .map(|chunk| chunk.map(BodyChunk::new));
     ServiceReply::StreamChunk(result)

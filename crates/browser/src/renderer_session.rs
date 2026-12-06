@@ -493,8 +493,7 @@ pub(crate) struct Session {
     stop: Arc<Stop>,
     wake: Arc<Notify>,
     client: Arc<dyn HostClient>,
-    // A host that must regain control sooner than one page turn (the WPT lane)
-    // pins the wall-clock budget of a single script turn here.
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a host that drives the clock pins one script turn's wall-clock budget here.
     turn_budget: Duration,
 }
 
@@ -1068,9 +1067,7 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         Command::DocumentState { frame } => {
             Handled::Reply(Reply::DocumentState(engine.document_state(frame)))
         }
-        Command::ScheduleState => {
-            Handled::Reply(Reply::ScheduleState(Ok(engine.schedule_state())))
-        }
+        Command::ScheduleState => Handled::Reply(Reply::ScheduleState(Ok(engine.schedule_state()))),
         Command::Dom { frame, request } => {
             Handled::Reply(Reply::Dom(engine.dom(frame, &request).map(Box::new)))
         }
