@@ -62,6 +62,14 @@ pub struct Session {
     budgets: Budgets,
     sidecar: Option<Sidecar>,
     virtual_time: bool,
+    engine: Option<Engine>,
+}
+
+struct Engine {
+    runtime: tokio::runtime::Runtime,
+    local: tokio::task::LocalSet,
+    browser: Browser,
+    manual: Option<Arc<net::ManualClock>>,
 }
 
 impl Session {
@@ -79,12 +87,17 @@ impl Session {
             budgets,
             sidecar,
             virtual_time,
+            engine: None,
         }
     }
 
     pub fn run(&mut self, case: &TestCase) -> Outcome {
         let started = Instant::now();
-        let outcome = self.run_case(case);
+        let budgets = self.budgets;
+        let outcome = match self.engine() {
+            Ok(engine) => engine.run(case, budgets),
+            Err(failure) => Err(failure),
+        };
         let (status, message, subtests) = match outcome {
             Ok(result) => (result.status, result.message, result.subtests),
             Err(failure) => {
@@ -113,7 +126,14 @@ impl Session {
         }
     }
 
-    fn run_case(&self, case: &TestCase) -> Result<Completed, Failure> {
+    fn engine(&mut self) -> Result<&mut Engine, Failure> {
+        if self.engine.is_none() {
+            self.engine = Some(self.launch()?);
+        }
+        Ok(self.engine.as_mut().expect("the engine was just built"))
+    }
+
+    fn launch(&self) -> Result<Engine, Failure> {
         // https://w3c.github.io/hr-time/#dfn-monotonic-clock
         let manual = self
             .virtual_time
@@ -128,36 +148,77 @@ impl Session {
         let transport: Arc<dyn net::Transport> =
             Arc::new(FrameTransport::new(origin, self.sidecar));
         let factory: TransportFactory = Arc::new(move |_options| Arc::clone(&transport));
-        let deadline = Instant::now() + self.budgets.for_case(case);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| Failure::Error(format!("harness runtime: {error}")))?;
         let local = tokio::task::LocalSet::new();
+        let browser = {
+            let _entered = local.enter();
+            runtime.block_on(local.run_until(async {
+                Browser::new(BrowserOptions {
+                    profile: Profile::default(),
+                    persistence: ProfilePersistence::Memory,
+                    network: net::AgentOptions {
+                        clock,
+                        ..net::AgentOptions::default()
+                    },
+                    transport: factory,
+                    carrier: Arc::new(EmbeddedCarrier::new()),
+                })
+                .map_err(|error| Failure::Error(format!("browser: {error}")))
+            }))?
+        };
+        Ok(Engine {
+            runtime,
+            local,
+            browser,
+            manual,
+        })
+    }
+
+    pub fn close(self) {
+        let Some(engine) = self.engine else {
+            return;
+        };
+        let Engine {
+            runtime,
+            local,
+            browser,
+            manual: _,
+        } = engine;
+        let _entered = local.enter();
+        let _ = runtime.block_on(local.run_until(browser.close()));
+    }
+}
+
+impl Engine {
+    fn run(&mut self, case: &TestCase, budgets: Budgets) -> Result<Completed, Failure> {
+        let deadline = Instant::now() + budgets.for_case(case);
+        let target = target_url(&case.relative);
+        let Engine {
+            runtime,
+            local,
+            browser,
+            manual,
+        } = self;
         let _entered = local.enter();
         runtime.block_on(local.run_until(async move {
-            let browser = Browser::new(BrowserOptions {
-                profile: Profile::default(),
-                persistence: ProfilePersistence::Memory,
-                network: net::AgentOptions {
-                    clock,
-                    ..net::AgentOptions::default()
-                },
-                transport: factory,
-                carrier: Arc::new(EmbeddedCarrier::new()),
-            })
-            .map_err(|error| Failure::Error(format!("browser: {error}")))?;
-            let tab = browser
-                .handle()
-                .create_tab()
+            let handle = browser.handle().clone();
+            let context = handle
+                .create_user_context()
+                .await
+                .map_err(|error| Failure::Error(format!("browser context: {error}")))?;
+            let tab = handle
+                .create_tab_in(context.clone())
                 .await
                 .map_err(|error| Failure::Error(format!("browser tab: {error}")))?;
             let run = Run {
-                target: target_url(&case.relative),
-                clock: manual,
+                target,
+                clock: manual.clone(),
                 deadline,
             };
-            let result = match case.kind {
+            let mut result = match case.kind {
                 Kind::Testharness => run_testharness(&tab, &run).await,
                 Kind::Crashtest => run_crashtest(&tab, &run).await,
                 Kind::Reftest => run_reftest(&tab, &run, case).await,
@@ -165,9 +226,15 @@ impl Session {
                     "testdriver requires the WebDriver lane".into(),
                 )),
             };
+            let tab_id = tab.id();
             drop(tab);
-            if let Err(error) = browser.close().await {
-                return result.and(Err(Failure::Error(format!("browser close: {error}"))));
+            if let Err(error) = handle.close_tab(tab_id).await {
+                result = result.and(Err(Failure::Error(format!("close tab: {error}"))));
+            }
+            if let Err(error) = handle.remove_user_context(&context).await {
+                result = result.and(Err(Failure::Error(format!(
+                    "remove user context: {error}"
+                ))));
             }
             result
         }))

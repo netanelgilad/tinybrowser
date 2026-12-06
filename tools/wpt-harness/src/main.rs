@@ -332,6 +332,16 @@ fn run_pending(
             let watchdog = &watchdog;
             scope.spawn(move || {
                 let virtual_time = options.clock == Clock::Paused;
+                let make_session = || {
+                    engine::Session::new(
+                        &options.root,
+                        options.content_types.clone(),
+                        options.budgets,
+                        options.sidecar,
+                        virtual_time,
+                    )
+                };
+                let mut session = make_session();
                 while let Some(&index) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let case = &cases[index];
                     if let Some(journal) = journal {
@@ -339,27 +349,26 @@ fn run_pending(
                     }
                     watchdog.enter(worker, index, options.budgets.for_case(case));
                     let started = Instant::now();
-                    let mut session = engine::Session::new(
-                        &options.root,
-                        options.content_types.clone(),
-                        options.budgets,
-                        options.sidecar,
-                        virtual_time,
-                    );
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         session.run(case)
                     }));
-                    let outcome = result.unwrap_or_else(|_| {
-                        Box::leak(Box::new(session));
-                        Outcome {
-                            id: case.id(),
-                            kind: case.kind,
-                            status: engine::Status::Error,
-                            message: Some("engine panicked".into()),
-                            subtests: Vec::new(),
-                            duration: started.elapsed(),
+                    let outcome = match result {
+                        Ok(outcome) => outcome,
+                        Err(_) => {
+                            // A panic must not unwind the browser's runtime: leak the
+                            // half-used session and give the worker a fresh one.
+                            Box::leak(Box::new(session));
+                            session = make_session();
+                            Outcome {
+                                id: case.id(),
+                                kind: case.kind,
+                                status: engine::Status::Error,
+                                message: Some("engine panicked".into()),
+                                subtests: Vec::new(),
+                                duration: started.elapsed(),
+                            }
                         }
-                    });
+                    };
                     watchdog.leave(worker);
                     let outcome = reported(&outcome);
                     if let Some(journal) = journal {
@@ -369,6 +378,7 @@ fn run_pending(
                         break;
                     }
                 }
+                session.close();
             });
         }
         drop(sender);

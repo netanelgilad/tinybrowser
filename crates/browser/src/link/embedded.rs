@@ -219,6 +219,8 @@ async fn drive(
     );
     let mut out = |message| from_renderer.try_send(message).is_ok();
     let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    let manual = client.clock().is_manual();
     loop {
         if stop.is_set() || *kill.borrow() {
             stop.request();
@@ -245,7 +247,7 @@ async fn drive(
                     None => false,
                 },
                 () = wake.notified() => true,
-                () = wait_for_deadline(deadline) => true,
+                () = wait_for_deadline(deadline, manual) => true,
             }
         };
         if !alive {
@@ -302,7 +304,13 @@ async fn wait_signal(signal: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_deadline(deadline: Option<Instant>) {
+async fn wait_for_deadline(deadline: Option<Instant>, manual: bool) {
+    if manual {
+        // The paused clock is advanced by its driver, which pokes the session.
+        // Sleeping until a manual deadline would wait it out on the wall clock.
+        std::future::pending::<()>().await;
+        return;
+    }
     match deadline {
         Some(deadline) => rt::sleep_until(deadline).await,
         None => std::future::pending().await,
