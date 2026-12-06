@@ -823,4 +823,71 @@ mod tests {
         .await;
         assert!(completed.is_ok(), "the fragment navigation or reload hung");
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reload_after_a_fragment_navigation_keeps_a_live_document() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let tab = browser.handle().create_tab().await.expect("tab");
+                tab.goto("https://example.test/a")
+                    .await
+                    .expect("first page");
+                assert!(
+                    tab.run_until_load_timeout(Duration::from_secs(10))
+                        .await
+                        .expect("first load")
+                );
+                tab.execute_script(page("window.marker = 'first'"))
+                    .await
+                    .expect("marker installs");
+
+                let mut events = tab.subscribe().expect("events");
+                assert_eq!(
+                    tab.goto("https://example.test/a#a")
+                        .await
+                        .expect("fragment page"),
+                    GotoOutcome::Fragment
+                );
+                rt::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match events.recv().await {
+                            Some(TabEvent::SameDocumentNavigation { frame, .. })
+                                if frame == FrameId::MAIN =>
+                            {
+                                break;
+                            }
+                            Some(_) => {}
+                            None => panic!("events closed before the fragment navigation"),
+                        }
+                    }
+                })
+                .await
+                .expect("the fragment navigation is reported");
+
+                tab.reload().await.expect("reload");
+                assert!(
+                    tab.run_until_load_timeout(Duration::from_secs(10))
+                        .await
+                        .expect("reload load"),
+                    "reload after a fragment navigation loads a new document"
+                );
+                assert_eq!(
+                    string(
+                        tab.execute_script(page("location.hash + ':' + typeof window.marker"))
+                            .await
+                            .expect("document evaluates after reload"),
+                    ),
+                    "#a:undefined",
+                    "the reload commits a fresh document at the fragment URL"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the reload hung");
+    }
 }

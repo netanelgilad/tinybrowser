@@ -457,10 +457,14 @@ impl SessionHistory {
         &mut self,
         frame: FrameId,
         url: Url,
-        state: String,
+        state: Option<String>,
         handling: HistoryHandling,
     ) {
-        if state.len() > MAX_HISTORY_STATE_BYTES || url.as_str().len() > MAX_HISTORY_URL_BYTES {
+        if state
+            .as_ref()
+            .is_some_and(|state| state.len() > MAX_HISTORY_STATE_BYTES)
+            || url.as_str().len() > MAX_HISTORY_URL_BYTES
+        {
             return;
         }
         let Some(active) = self.active_entry(frame) else {
@@ -470,7 +474,7 @@ impl SessionHistory {
             HistoryHandling::Replace => {
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == active) {
                     entry.url = url;
-                    entry.state = Some(state);
+                    entry.state = state;
                 }
                 self.evict_excess_entries(active);
             }
@@ -486,7 +490,7 @@ impl SessionHistory {
                     .and_then(|entry| entry.local_html.clone());
                 self.truncate_forward();
                 let step = self.current_step.saturating_add(1);
-                let id = self.insert_entry(frame, step, None, url, None, Some(state));
+                let id = self.insert_entry(frame, step, None, url, None, state);
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
                     entry.document = document;
                     entry.title = title;
@@ -1028,7 +1032,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/hash"),
-            "{}".into(),
+            Some("{}".into()),
             renderer::HistoryHandling::Push,
         );
         let pushed = history.current_entry();
@@ -1061,7 +1065,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/a#hash"),
-            "{}".into(),
+            Some("{}".into()),
             renderer::HistoryHandling::Push,
         );
         let pushed = history.current_entry();
@@ -1362,7 +1366,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             url("https://example.com/huge"),
-            oversized,
+            Some(oversized),
             super::HistoryHandling::Push,
         );
         assert_eq!(history.entries.len(), 1);
@@ -1375,7 +1379,7 @@ mod tests {
             history.update(
                 FrameId::MAIN,
                 url(&format!("https://example.com/{i}")),
-                format!("state-{i}"),
+                Some(format!("state-{i}")),
                 super::HistoryHandling::Push,
             );
         }
@@ -1392,7 +1396,7 @@ mod tests {
         history.update(
             FrameId::MAIN,
             oversized_url,
-            "ok".into(),
+            Some("ok".into()),
             super::HistoryHandling::Push,
         );
         assert_eq!(
@@ -1415,7 +1419,7 @@ mod tests {
             history.update(
                 FrameId::MAIN,
                 url(&format!("https://example.com/big/{i}")),
-                chunk.clone(),
+                Some(chunk.clone()),
                 super::HistoryHandling::Push,
             );
         }

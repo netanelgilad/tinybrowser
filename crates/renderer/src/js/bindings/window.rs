@@ -288,7 +288,8 @@ fn navigate_to_fragment(
             crate::protocol::HistoryHandling::Push
         };
         doc.document_url = url.clone();
-        doc.history.apply("null".to_owned(), handling);
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
+        doc.history.apply(None, handling);
         (old_url, handling)
     };
     sync_fragment_state(ctx, caller, owner);

@@ -403,7 +403,7 @@ interface engine {
         /// A frame started a navigation, before it committed.
         navigation-started(navigation-start),
         /// Same-document history state was pushed or replaced.
-        history-updated(tuple<string, string, history-handling>),
+        history-updated(tuple<string, option<string>, history-handling>),
         /// The page requested session history traversal.
         history-traversal(s32),
         /// A child frame was added to the frame tree with this URL.

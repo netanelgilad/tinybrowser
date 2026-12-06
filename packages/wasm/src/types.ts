@@ -123,7 +123,7 @@ export interface NavigationStart {
 export type FrameEventType =
   | { tag: "navigated"; val: string }
   | { tag: "navigation-started"; val: NavigationStart }
-  | { tag: "history-updated"; val: [string, string, RawHistoryHandling] }
+  | { tag: "history-updated"; val: [string, string | undefined, RawHistoryHandling] }
   | { tag: "history-traversal"; val: number }
   | { tag: "frame-added"; val: string }
   | { tag: "frame-removed" }

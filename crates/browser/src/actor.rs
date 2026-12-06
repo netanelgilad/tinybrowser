@@ -78,7 +78,7 @@ pub enum TabEvent {
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-pushstate
     HistoryUpdated {
         url: String,
-        state: String,
+        state: Option<String>,
         handling: renderer::HistoryHandling,
     },
     // https://html.spec.whatwg.org/multipage/nav-history-apis.html#dom-history-back
@@ -2091,7 +2091,7 @@ impl Tab {
                 state,
                 handling,
             } => {
-                self.apply_history_update(frame, url, state, *handling)
+                self.apply_history_update(frame, url, state.as_deref(), *handling)
                     .await;
             }
             BrowserEvent::HistoryTraversal { delta } => {
@@ -2246,7 +2246,7 @@ impl Tab {
         &mut self,
         frame: FrameId,
         url: &str,
-        state: &str,
+        state: Option<&str>,
         handling: renderer::HistoryHandling,
     ) {
         let Ok(url) = Url::parse(url) else {
@@ -2264,10 +2264,10 @@ impl Tab {
             return;
         }
         self.history
-            .update(frame, url.clone(), state.to_owned(), handling);
+            .update(frame, url.clone(), state.map(str::to_owned), handling);
         self.record_event(TabEvent::HistoryUpdated {
             url: url.to_string(),
-            state: state.to_owned(),
+            state: state.map(str::to_owned),
             handling,
         })
         .await;

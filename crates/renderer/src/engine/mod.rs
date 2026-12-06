@@ -1559,7 +1559,7 @@ impl Engine {
     fn embedded_entry(&self, entry_id: EntryId) -> Option<(String, bool, Option<String>)> {
         let entry = self.entry_cache.get(&entry_id)?;
         if let Some(entry) = &entry.same_document {
-            return Some((entry.url.clone(), true, Some(entry.state.clone())));
+            return Some((entry.url.clone(), true, entry.state.clone()));
         }
         let url = entry
             .navigation

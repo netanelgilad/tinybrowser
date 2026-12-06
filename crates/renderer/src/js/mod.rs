@@ -2636,7 +2636,7 @@ fn install_history_host_functions(
                 let mut doc = world.doc_mut();
                 doc.document_url = next;
                 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-                doc.history.apply(state.clone(), handling);
+                doc.history.apply(Some(state.clone()), handling);
                 doc.history.length
             };
             world

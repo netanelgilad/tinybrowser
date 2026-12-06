@@ -276,7 +276,7 @@ pub enum BrowserEvent {
     FrameRemoved,
     HistoryUpdated {
         url: String,
-        state: String,
+        state: Option<String>,
         handling: HistoryHandling,
     },
     HistoryTraversal {
@@ -724,8 +724,8 @@ pub struct HistorySnapshot {
 
 impl HistorySnapshot {
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#url-and-history-update-steps
-    pub fn apply(&mut self, state: String, handling: HistoryHandling) {
-        self.state = Some(state);
+    pub fn apply(&mut self, state: Option<String>, handling: HistoryHandling) {
+        self.state = state;
         match handling {
             HistoryHandling::Push => {
                 self.index = self.index.saturating_add(1);
@@ -1815,7 +1815,7 @@ mod history_snapshot_tests {
             index: 1,
             state: None,
         };
-        snapshot.apply("{}".to_owned(), HistoryHandling::Push);
+        snapshot.apply(Some("{}".to_owned()), HistoryHandling::Push);
         assert_eq!((snapshot.length, snapshot.index), (3, 2));
 
         let mut snapshot = HistorySnapshot {
@@ -1823,7 +1823,7 @@ mod history_snapshot_tests {
             index: 2,
             state: None,
         };
-        snapshot.apply("{}".to_owned(), HistoryHandling::Push);
+        snapshot.apply(Some("{}".to_owned()), HistoryHandling::Push);
         assert_eq!((snapshot.length, snapshot.index), (4, 3));
     }
 
@@ -1834,7 +1834,7 @@ mod history_snapshot_tests {
             index: 2,
             state: None,
         };
-        snapshot.apply("{}".to_owned(), HistoryHandling::Replace);
+        snapshot.apply(Some("{}".to_owned()), HistoryHandling::Replace);
         assert_eq!((snapshot.length, snapshot.index), (4, 2));
     }
 }

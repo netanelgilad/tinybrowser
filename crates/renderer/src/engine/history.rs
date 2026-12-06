@@ -18,7 +18,7 @@ pub(super) struct FrameHistoryEntry {
 #[derive(Clone)]
 pub(super) struct SameDocumentEntry {
     pub(super) url: String,
-    pub(super) state: String,
+    pub(super) state: Option<String>,
 }
 
 // https://html.spec.whatwg.org/multipage/browsing-the-web.html#joint-session-history
