@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       harness-chunks:
-        description: In-process chunk jobs; each runs 8 shards on 3 harness processes.
+        description: In-process chunk jobs; each runs 12 shards on 3 harness processes.
         type: string
         default: "5"
       webdriver-chunks:
@@ -39,7 +39,7 @@ env:
   OPENSSL_NO_VENDOR: "1"
   WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '5' }}
   WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '4' }}
-  WPT_SHARDS_PER_CHUNK: "8"
+  WPT_SHARDS_PER_CHUNK: "12"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
   WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
 

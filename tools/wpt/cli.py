@@ -82,6 +82,7 @@ from sharding import (
     load_timing,
     normalize_roots,
     overlapping,
+    report_totals,
     shard_paths,
     timing_key,
     timings_main,
@@ -2928,6 +2929,25 @@ def _selftest_shards() -> None:
     assert normalize_roots(["/dom", "/dom/ranges/"]) == ["dom"]
     assert normalize_roots(["/"]) == [""]
     assert normalize_roots([]) == [""]
+
+    with tempfile.TemporaryDirectory() as scratch:
+        report = Path(scratch) / "report.json"
+        report.write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"test": "/a/x.html?1-2", "duration": 1500},
+                        {"test": "/a/x.html?2-3", "duration": 700},
+                        {"test": "/a/y.html", "duration": 200},
+                        {"test": "/a/z.html", "duration": 50},
+                    ]
+                }
+            )
+        )
+        totals, default, _ = report_totals([report])
+        assert totals["a/x.html"] == 2200
+        assert totals["a/y.html"] == 200
+        assert default == 50
 
     variants = shard_paths(["/a.html?x", "/a.html?y", "/b/c.html"], 2, {}, 1.0)
     assert sorted(test for shard in variants for test in shard.tests) == [

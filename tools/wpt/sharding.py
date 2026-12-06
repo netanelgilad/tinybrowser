@@ -7,10 +7,11 @@ shard count rather than the test count and each runner keeps all of its CPUs
 busy.
 
 The weights come from `timing.json.gz`, a checked-in table built from one
-scored run by `cli.py timings`. Only tests that take at least a second are
-listed; everything else gets the lane's average fast test. A test missing from
-the table (a new WPT directory, a bumped pin) therefore still has a weight and is
-still run: weights decide balance only, never membership.
+scored run by `cli.py timings`. It stores the summed cost of a path's query
+variants, because a path selects them all; paths over 100 ms are listed and
+everything else gets the lane's average fast path. A test missing from the table
+(a new WPT directory, a bumped pin) therefore still has a weight and is still
+run: weights decide balance only, never membership.
 
 The split is a tree cut: a directory heavier than the target share becomes its
 children plus the tests that sit directly in it. The leaves are then packed
@@ -31,7 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TIMING_FILE = ROOT / "tools" / "wpt" / "timing.json.gz"
-SLOW_MS = 1000.0
+MEASURED_MS = 100.0
 
 
 def eprint(*parts: object) -> None:
@@ -217,8 +218,14 @@ def shard_paths(
 
 
 def report_totals(reports: list[Path]) -> tuple[dict[str, float], float, str]:
-    """Per-test milliseconds across reports, plus the fast-test default and
-    WPT revision."""
+    """Per-path milliseconds across reports, plus the fast-path default and
+    WPT revision.
+
+    A path selects every query variant of its file (the harness matches paths
+    without the query), so the cost of one path is the sum of its variants, not
+    the largest one. An `/encoding` decoder file with 18 variants costs the
+    shard that runs it for all 18.
+    """
     durations: dict[str, float] = {}
     revision = ""
     for report in reports:
@@ -239,10 +246,10 @@ def report_totals(reports: list[Path]) -> tuple[dict[str, float], float, str]:
             if not isinstance(duration, (int, float)) or duration <= 0:
                 continue
             key = timing_key(test)
-            durations[key] = max(durations.get(key, 0.0), float(duration))
+            durations[key] = durations.get(key, 0.0) + float(duration)
     if not durations:
         raise ValueError(f"no results in {len(reports)} report(s)")
-    fast = [ms for ms in durations.values() if ms < SLOW_MS]
+    fast = [ms for ms in durations.values() if ms < MEASURED_MS]
     default = statistics.fmean(fast) if fast else statistics.median(durations.values())
     return durations, default, revision
 
@@ -285,7 +292,7 @@ def timings_main(argv: list[str]) -> int:
             "tests": {
                 test: round(ms, 3)
                 for test, ms in sorted(durations.items())
-                if ms >= SLOW_MS
+                if ms >= MEASURED_MS
             },
         }
     if len(revisions) > 1:
@@ -297,7 +304,7 @@ def timings_main(argv: list[str]) -> int:
     table = {
         "schema": 1,
         "wpt_revision": next(iter(revisions), ""),
-        "slow_ms": SLOW_MS,
+        "measured_ms": MEASURED_MS,
         "lanes": lanes,
     }
     out = Path(args.out)
@@ -308,7 +315,7 @@ def timings_main(argv: list[str]) -> int:
     for lane, entry in lanes.items():
         eprint(
             f"wpt: timings: {lane}: {len(entry['tests'])} tests over "
-            f"{SLOW_MS:.0f} ms, fast default {entry['default_ms']} ms"
+            f"{MEASURED_MS:.0f} ms, fast default {entry['default_ms']} ms"
         )
     eprint(f"wpt: timings: wrote {out} ({out.stat().st_size} bytes)")
     return 0

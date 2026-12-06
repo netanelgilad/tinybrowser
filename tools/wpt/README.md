@@ -169,7 +169,7 @@ It is an engine re-entrancy bug to fix, not a harness one.
 CI has a fixed runner budget, so each job keeps all of its CPUs busy instead
 of owning one chunk. `--shards N` splits a lane's selection into N path sets
 of similar modelled wall time; `--shard FIRST-LAST` runs the named ones. A job
-owns eight shards and hands them to a pool of three harness processes, each with
+owns twelve shards and hands them to a pool of three harness processes, each with
 its own journal and report; a process takes the next shard when it finishes, so
 a shard that runs long costs one tail rather than the job's wall time. The cli
 then merges the job's reports with `wpt-report merge`. The WebDriver lane runs
@@ -180,16 +180,21 @@ Three processes is the measured budget of a four-vCPU runner. A pinned-CPU
 slice of 73 files capped 7 of them at four processes against 5 alone, and summed
 per-test time rose 26% (69.9 s against 55.4 s); three processes capped 5, the
 same as one, and cost 5% (58.4 s). The fourth CPU stays with the wptserve
-sidecar, so a file never runs beside the server on a core it needs. Eight
-shards per job keeps the pool fed at a granularity of about a sixth of the job.
+sidecar, so a file never runs beside the server on a core it needs. Twelve
+shards per job gives every process four rounds and leaves a slow shard a small
+tail.
 
 The weights come from `tools/wpt/timing.json.gz`, a checked-in table built from
 one scored run by `cli.py timings --in-process REPORT... --webdriver REPORT...`.
-Only tests that take at least a second are listed; everything else gets that
-lane's average fast test. A test missing from the table (a new WPT directory, a
-bumped pin) therefore still has a weight and is still run: weights decide
-balance only, never membership. Use the `wpt-report-*` artifacts for the
-command; `wpt-merged`'s `merged.json` has no lane labels.
+A path's weight is the sum of its query variants, because a path selects
+every variant of its file (the harness matches paths without the query); an
+`/encoding` decoder file with eighteen variants costs whichever shard runs it
+for all eighteen, and taking only the largest variant made one shard 12x its
+modelled weight. Paths over 100 ms are listed; everything else gets the lane's
+average fast path. A test missing from the table (a new WPT directory, a bumped
+pin) therefore still has a weight and is still run: weights decide balance
+only, never membership. Use the `wpt-report-*` artifacts for the command;
+`wpt-merged`'s `merged.json` has no lane labels.
 
 The split is a tree cut: a directory heavier than the target share becomes its
 children plus the tests that sit directly in it. The leaves are packed
