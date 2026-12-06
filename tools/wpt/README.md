@@ -223,12 +223,47 @@ older point then cannot show a fall that only changed the denominator. A WPT pin
 bump makes the diff incomparable, and publish says so instead of reporting
 phantom fixes.
 
-`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to
-`main`. A push to `main` publishes this record and commits the result to
-`tinybrowser-dev/tinybrowser-wpt-results`. A pull request runs the same
-publisher into a scratch clone of that repository and appends the regression
-summary to the job summary; the pull request report never fails the check and
-never pushes. Pull requests from forks get a read-only token and no secrets.
+## CI tiers
+
+`.github/workflows/ci.yml` runs three tiers.
+
+A pull request to `main` runs the fast tier: the `tools/check clippy` gate,
+`cargo test --workspace`, the wasm and Android cross-checks, packages, the
+blitz fork tests, the macOS and Windows sandbox job, and the Playwright
+upstream gate when the changed paths reach the browser. The fast tier never
+runs WPT.
+
+Add the `full-wpt` label to a pull request to run the WPT stage too; create it
+once with `gh label create full-wpt` if the repository lacks it. The job
+summary holds the regression summary against the published history. The report
+never fails the check and never pushes: it publishes into a scratch clone of
+`tinybrowser-dev/tinybrowser-wpt-results`. Pull requests from forks get a
+read-only token and no secrets.
+
+A push to `main` runs every suite, publishes the record, and commits it to
+`tinybrowser-dev/tinybrowser-wpt-results`. When the diff names regressions, the
+same job opens the issue labelled `wpt-regression`, or comments on the open
+one. The body names the commit, the previous scored commit, the compare range,
+and the regressed tests (truncated). CI closes nothing; close the issue when
+the regressions are fixed. A newer push to `main` cancels the run still in
+progress, so a burst of merges costs one run.
+
+`workflow_dispatch` on any branch runs every suite like a push to `main` and
+prints the diff against the published `main` baseline in the job summary.
+
+## Train runs
+
+To land several pull requests at once, merge them onto an integration branch
+and dispatch CI on that branch:
+
+```sh
+gh workflow run ci.yml --ref integration-wave
+```
+
+Read the regression diff in the run summary. Bisect only when the diff shows a
+regression, then fast-forward `main` onto the integration branch. One dispatch
+costs one full run instead of one per pull request, and the diff is against the
+last scored `main` commit.
 
 ## Timeouts
 
