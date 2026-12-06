@@ -3,6 +3,7 @@
     reason = "the rquickjs native-function ABI passes Ctx and JS arguments by value"
 )]
 
+mod animation_frames;
 mod bindings;
 mod blob;
 mod bridge;
@@ -619,6 +620,8 @@ pub(crate) struct JsRealm {
     terminate: Option<Arc<AtomicBool>>,
     budget_depth: Cell<usize>,
     turn_deadline: Rc<Cell<Option<Instant>>>,
+    // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#animation-frames
+    animation_frames: Rc<RefCell<animation_frames::AnimationFrames>>,
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#perform-a-microtask-checkpoint
@@ -691,6 +694,7 @@ impl JsRealm {
             terminate,
             budget_depth: Cell::new(0),
             turn_deadline,
+            animation_frames: Rc::new(RefCell::new(animation_frames::AnimationFrames::default())),
         };
         if worker {
             if let Err(error) = host.install_worker() {
@@ -1457,6 +1461,16 @@ impl JsRealm {
         })
     }
 
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    pub(crate) fn fire_resize(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                events::fire_trusted(&ctx, world::EventTargetKey::Window, "resize", false, false)?;
+                Ok(())
+            })
+        })
+    }
+
     // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
     pub(crate) fn fire_scroll_events(
         &self,
@@ -1482,6 +1496,38 @@ impl JsRealm {
                 for event in events {
                     bindings::fire_animation_event(&ctx, event)?;
                 }
+                Ok(())
+            })
+        })
+    }
+
+    // https://drafts.csswg.org/resize-observer/#broadcast-active-resize-observations
+    pub(crate) fn broadcast_resize_observations(&self) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let Some(func) =
+                    host.get::<_, Option<Function>>("__tbBroadcastResizeObservations")?
+                else {
+                    return Ok(());
+                };
+                func.call::<_, ()>(())?;
+                Ok(())
+            })
+        })
+    }
+
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    pub(crate) fn update_intersection_observations(&self, timestamp: f64) -> Result<(), JsError> {
+        self.with_budget(None, MicrotaskCheckpoint::Perform, || {
+            self.context.with(|ctx| {
+                let host = bridge::object(&ctx)?;
+                let Some(func) =
+                    host.get::<_, Option<Function>>("__tbUpdateIntersectionObservations")?
+                else {
+                    return Ok(());
+                };
+                func.call::<_, ()>((timestamp,))?;
                 Ok(())
             })
         })
@@ -1886,6 +1932,8 @@ impl JsRealm {
         self.context.with(|ctx| {
             bindings::install(&ctx, &world)?;
             self.install_task_host_functions(&ctx, &world)?;
+            Self::install_animation_frame_host_functions(&ctx, &self.animation_frames)?;
+            install_observation_host_functions(&ctx)?;
             Self::install_document_host_functions(&ctx, &world)?;
             Self::install_url_host_functions(&ctx, &world)?;
             install_storage_host_functions(&ctx, &world)?;
@@ -2688,6 +2736,24 @@ fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, 
     getrandom::fill(&mut bytes)
         .map_err(|error| Exception::throw_internal(&ctx, &error.to_string()))?;
     TypedArray::new(ctx, bytes)
+}
+
+// https://drafts.csswg.org/resize-observer/#html-event-loop
+// https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+fn observation_pending(ctx: Ctx<'_>) {
+    if let Ok(world) = bindings::world(&ctx) {
+        world.borrow().observations_pending.set(true);
+    }
+}
+
+crate::js::host_fn::host_fn!(wrap_observation_pending = observation_pending(ctx) -> ());
+
+fn install_observation_host_functions(ctx: &Ctx<'_>) -> Result<(), JsError> {
+    bridge::object(ctx)?.set(
+        "__tbObservationPending",
+        crate::js::host_fn::function(ctx, 0, wrap_observation_pending)?,
+    )?;
+    Ok(())
 }
 
 fn install_window_host_functions(ctx: &Ctx<'_>, world: &Rc<RefCell<World>>) -> Result<(), JsError> {

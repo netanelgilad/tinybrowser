@@ -1,4 +1,5 @@
 timers.js
+animation_frames.js
 url.js
 dom.js
 cssom.js

@@ -12,29 +12,19 @@ use crate::task_queue::{RealmId, TaskSource};
 
 const MAX_REALM_REQUESTS_PER_TURN: usize = 1024;
 
-// https://drafts.csswg.org/cssom-view/#scroll-an-element
-const SCROLL_FRAME_INTERVAL: Duration = Duration::from_millis(16);
-
 impl Document {
     pub(crate) fn drain_step(&mut self) -> bool {
-        self.world.borrow().runtime.advance_animation_time();
         self.adopt_dial_completions();
         while let Some(id) = self.due_timer() {
             self.tasks.push(TaskSource::Timer, Task::Timer(id));
         }
         self.adopt_js_work();
-        self.adopt_scroll_events();
-        self.adopt_animation_events();
         self.note_modulepreloads();
         self.drain_blitz_fetches();
         self.launch_queued_dials();
         self.adopt_dial_completions();
         let Some(task) = self.tasks.pop_front() else {
             let fired = self.check_load();
-            // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-            self.adopt_scroll_events();
-            // https://drafts.csswg.org/css-animations-1/#events
-            self.adopt_animation_events();
             return !self.stop.is_set()
                 && (fired
                     || self.has_pending_frame_loads()
@@ -105,15 +95,7 @@ impl Document {
 
     #[must_use]
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        let timers = self.timers.next_deadline();
-        // https://drafts.csswg.org/cssom-view/#scroll-an-element
-        // https://drafts.csswg.org/css-animations-1/#events
-        let frame = (self.scroll_animation_active() || self.css_animation_active())
-            .then(|| self.world.borrow().runtime.now() + SCROLL_FRAME_INTERVAL);
-        match (timers, frame) {
-            (Some(timer), Some(frame)) => Some(timer.min(frame)),
-            (timer, frame) => timer.or(frame),
-        }
+        self.timers.next_deadline()
     }
 
     pub(crate) fn schedule_timer(&mut self, delay: Duration) -> TimerId {
@@ -286,11 +268,6 @@ impl Document {
                 self.fire_js(|js| js.fire_dialog_close(node));
                 self.adopt_js_work();
             }
-            Task::ScrollEvents => {
-                let events = self.ui_events.take_scroll();
-                self.fire_js(|js| js.fire_scroll_events(&events));
-                self.adopt_js_work();
-            }
             Task::AnimationEvents => {
                 let events = self.ui_events.take_animation();
                 self.fire_js(|js| js.fire_animation_events(&events));
@@ -315,7 +292,7 @@ impl Document {
         self.adopt_js_work();
     }
 
-    pub(in crate::document) fn adopt_js_work(&mut self) {
+    pub(crate) fn adopt_js_work(&mut self) {
         for _ in 0..MAX_REALM_REQUESTS_PER_TURN {
             let Some(request) = self.world.borrow().pop_outbox() else {
                 break;

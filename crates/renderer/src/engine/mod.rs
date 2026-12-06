@@ -1,4 +1,5 @@
 mod history;
+mod rendering;
 
 use self::history::{FrameHistoryEntry, SameDocumentEntry, StandaloneHistory};
 
@@ -111,6 +112,8 @@ pub struct Engine {
     shared_workers: HashMap<SharedWorkerKey, SharedRealm>,
     // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
     scene: crate::render::ScenePainter,
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
+    last_rendering: Instant,
 }
 
 struct JsWaiter {
@@ -185,6 +188,7 @@ impl Engine {
             worker_dir,
             font_ctx: group.fonts.font_context(),
         };
+        let last_rendering = runtime.now();
         let main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
         let mut frames = BTreeMap::new();
         frames.insert(FrameId::MAIN, main);
@@ -203,6 +207,7 @@ impl Engine {
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
+            last_rendering,
         }
     }
 
@@ -270,6 +275,7 @@ impl Engine {
             worker_dir,
             font_ctx,
         };
+        let last_rendering = runtime.now();
         let mut main = Document::with_shared(FrameId::MAIN, &runtime, &init_scripts, &bindings);
         main.install_local_popup(opener_world, &init.tab, opener);
         if init.navigates {
@@ -293,6 +299,7 @@ impl Engine {
             js_waiters: Vec::new(),
             shared_workers: HashMap::new(),
             scene: crate::render::ScenePainter::new(),
+            last_rendering,
         }
     }
 
@@ -687,10 +694,13 @@ impl Engine {
             let Some(document) = self.frames.get_mut(&child) else {
                 continue;
             };
-            if !parent_changed && document.frame_viewport_epoch() == parent_epoch {
+            let viewport = document.viewport.with_size(size.0, size.1);
+            if !parent_changed
+                && document.frame_viewport_epoch() == parent_epoch
+                && document.viewport == viewport
+            {
                 continue;
             }
-            let viewport = document.viewport.with_size(size.0, size.1);
             if document.viewport != viewport {
                 document.set_viewport(viewport);
             }
@@ -1203,6 +1213,8 @@ impl Engine {
         request: &crate::ScreenshotRequest,
     ) -> Result<crate::RgbaImage, TabError> {
         // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-captureScreenshot
+        // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity — a requested paint is a rendering opportunity, so it consumes one rendering update and then paints what that update produced.
+        self.update_rendering();
         let (css_width, css_height) =
             capture_sides(request.viewport_width, request.viewport_height)?;
         let document = self
@@ -1215,8 +1227,6 @@ impl Engine {
         let world = document.world();
         let (image, passes) = {
             let world = world.borrow();
-            // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events
-            world.runtime.advance_animation_time();
             let Some(mut parsed) = world.main_document_mut() else {
                 return Err(TabError::RendererUnavailable {
                     message: "no document to render".into(),
@@ -1354,14 +1364,6 @@ impl Engine {
         self.drain_ready_until(std::time::Instant::now() + crate::TURN_SCRIPT_BUDGET)
     }
 
-    // https://drafts.csswg.org/css-animations-1/#events
-    pub(crate) fn sample_animations(&mut self) {
-        self.runtime.advance_animation_time();
-        for document in self.frames.values_mut() {
-            document.sample_animations();
-        }
-    }
-
     #[must_use]
     pub fn drain_ready_until(&mut self, deadline: std::time::Instant) -> bool {
         self.drain_ready_slice(deadline, deadline)
@@ -1405,6 +1407,11 @@ impl Engine {
             // https://html.spec.whatwg.org/multipage/workers.html#worker-processing-model
             let now = self.runtime.now();
             let epoch = self.runtime.animation_epoch;
+            // https://html.spec.whatwg.org/multipage/webappapis.html#update-the-rendering
+            if self.rendering_due(now) {
+                self.update_rendering();
+                ran = true;
+            }
             let mut workers_ran = false;
             self.runtime.worker_dir.with_workers(|workers| {
                 for worker in workers.values_mut() {
@@ -1435,7 +1442,9 @@ impl Engine {
     pub fn has_ready_work(&self) -> bool {
         let now = self.runtime.now();
         let epoch = self.runtime.animation_epoch;
-        self.frames.values().any(Document::has_ready_work)
+        // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
+        self.rendering_due(now)
+            || self.frames.values().any(Document::has_ready_work)
             || self.runtime.worker_dir.with_workers(|workers| {
                 workers
                     .values()
@@ -1731,6 +1740,7 @@ impl Engine {
                     .filter_map(|worker| worker.next_deadline(epoch))
                     .min()
             }))
+            .chain(self.frame_deadline())
             .min()
     }
 
@@ -3201,7 +3211,7 @@ mod data_url_tests {
 #[cfg(test)]
 mod messaging_tests {
     use super::{Engine, FrameId, Mount, ResponseHead};
-    use crate::test_services::NullServices;
+    use crate::test_services::{ManualClock, NullServices};
     use std::sync::Arc;
     use url::Url;
 
@@ -3212,6 +3222,20 @@ mod messaging_tests {
             Arc::new(tokio::sync::Notify::new()),
             net::ValidIdentity::default(),
         )
+    }
+
+    fn clocked_engine() -> (Engine, Arc<ManualClock>) {
+        let clock = Arc::new(ManualClock::new());
+        let services: Arc<dyn crate::BrowserServices> = Arc::new(NullServices::with_clock(
+            net::Clock::new(Arc::clone(&clock)),
+        ));
+        let engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        (engine, clock)
     }
 
     fn mount(url: &str, body: &str) -> Mount {
@@ -4174,7 +4198,7 @@ mod messaging_tests {
 
     #[test]
     fn mutations_in_one_batch_settle_once() {
-        let mut engine = engine();
+        let (mut engine, _clock) = clocked_engine();
         engine
             .mount_frame(
                 FrameId::MAIN,

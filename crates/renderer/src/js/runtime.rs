@@ -81,15 +81,16 @@ impl SharedRuntime {
         f64::from_bits(self.animation_time.load(Ordering::Acquire))
     }
 
-    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — advanced once per event loop step, since the engine has no separate rendering opportunity.
-    pub(crate) fn advance_animation_time(&self) {
-        let seconds = self
-            .clock
-            .monotonic()
+    // https://drafts.csswg.org/web-animations-1/#update-animations-and-send-events — the timeline's current time advances exactly once per rendering update; it never moves inside a task.
+    pub(crate) fn advance_rendering_time(&self, now: Instant) {
+        let seconds = now
             .saturating_duration_since(self.animation_epoch)
             .as_secs_f64();
-        self.animation_time
-            .store(seconds.to_bits(), Ordering::Release);
+        let previous = self.animation_time.load(Ordering::Acquire);
+        if seconds > f64::from_bits(previous) {
+            self.animation_time
+                .store(seconds.to_bits(), Ordering::Release);
+        }
     }
 
     pub(crate) fn push_worker_request_waking(&self, request: WorkerRequest) {

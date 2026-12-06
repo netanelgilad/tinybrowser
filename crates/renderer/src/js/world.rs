@@ -1185,6 +1185,9 @@ pub(crate) struct World {
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#timer-initialisation-steps
     pub(crate) timer_string: Cell<bool>,
     pub(crate) outbox: Outbox,
+    // https://drafts.csswg.org/resize-observer/#html-event-loop
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    pub(crate) observations_pending: Rc<Cell<bool>>,
     // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
     task_sink: crate::task_queue::TaskSink,
     window_object: Option<Persistent<Object<'static>>>,
@@ -1697,6 +1700,7 @@ impl World {
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
             outbox: Rc::new(RefCell::new(VecDeque::new())),
+            observations_pending: Rc::new(Cell::new(false)),
             task_sink: crate::task_queue::TaskSink::noop(),
             window_object: None,
             standalone_targets: HashMap::new(),
@@ -1740,6 +1744,7 @@ impl World {
             isolated_wrappers: RefCell::new(HashMap::new()),
             timer_string: Cell::new(false),
             outbox: Rc::clone(&main.outbox),
+            observations_pending: Rc::clone(&main.observations_pending),
             task_sink: main.task_sink.clone(),
             window_object: None,
             standalone_targets: HashMap::new(),

@@ -1,5 +1,5 @@
 use enumerated::Enumerated;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,6 +37,7 @@ mod intern;
 mod load;
 mod modules;
 pub(crate) mod parser;
+mod rendering;
 mod state;
 
 pub(crate) use crate::js::ScriptValue;
@@ -144,8 +145,6 @@ enum Task {
     ToggleEvent(crate::dom::tree::NodeId),
     // https://html.spec.whatwg.org/multipage/interactive-elements.html#the-dialog-element:close-event
     DialogClose(crate::dom::tree::NodeId),
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    ScrollEvents,
     // https://drafts.csswg.org/css-animations-1/#events
     AnimationEvents,
     // https://html.spec.whatwg.org/multipage/webappapis.html#notify-about-rejected-promises
@@ -546,6 +545,12 @@ pub(crate) struct Document {
     url: Url,
     tasks: crate::task_queue::TaskQueue<Task>,
     toggles: crate::task_queue::ToggleCoalescer,
+    // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+    resize_pending: bool,
+    // https://drafts.csswg.org/resize-observer/#html-event-loop
+    // https://w3c.github.io/IntersectionObserver/#run-the-update-intersection-observations-steps
+    observations_pending: Rc<Cell<bool>>,
+    // https://drafts.csswg.org/css-animations-1/#events
     ui_events: UiEventQueue,
     timers: crate::timers::TimerQueue<Option<(crate::task_queue::RealmId, PageTimerId)>>,
     dials: DialLedger,
@@ -808,6 +813,7 @@ impl Document {
         world.borrow_mut().set_frame_host(frame_host(&new_frames));
         let (blitz_tx, blitz_rx) = std::sync::mpsc::channel();
         let (settle_tx, settle_rx) = std::sync::mpsc::channel();
+        let observations_pending = Rc::clone(&world.borrow().observations_pending);
         let net_provider =
             std::sync::Arc::new(crate::render::TinyNetProvider::new(blitz_tx, settle_tx));
         Self {
@@ -836,6 +842,8 @@ impl Document {
             url: document_url,
             tasks,
             toggles,
+            resize_pending: false,
+            observations_pending,
             ui_events: UiEventQueue::default(),
             timers: crate::timers::TimerQueue::default(),
             dials: DialLedger::new(Arc::clone(&runtime.stop), Arc::clone(&runtime.wake)),
@@ -2784,16 +2792,16 @@ impl Document {
 
     pub(crate) fn set_viewport(&mut self, viewport: Viewport) {
         let scale_changed = self.viewport.device_scale_factor != viewport.device_scale_factor;
+        if self.viewport != viewport {
+            // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
+            self.resize_pending = true;
+        }
         self.viewport = viewport;
         self.apply_viewport();
         if scale_changed {
             self.restart_images();
         }
         self.settle_layout();
-        // https://drafts.csswg.org/cssom-view/#evaluate-media-queries-and-report-changes
-        // https://drafts.csswg.org/cssom-view/#run-the-resize-steps
-        self.fire_js(super::js::JsRealm::report_media_changes);
-        self.fire_js(super::js::JsRealm::report_visual_viewport_changes);
     }
 
     pub(crate) fn set_viewport_without_relayout(&mut self, viewport: Viewport) {
@@ -3900,23 +3908,6 @@ impl Document {
             .is_some_and(|parsed| parsed.document.base.has_finishing_css_animations())
     }
 
-    // https://drafts.csswg.org/cssom-view/#run-the-scroll-steps
-    fn adopt_scroll_events(&mut self) {
-        let events = {
-            let world = self.world.borrow();
-            match world.main_document_mut() {
-                Some(mut parsed) => parsed.document.base.take_pending_scroll_events(),
-                None => Vec::new(),
-            }
-        };
-        if self.ui_events.push_scroll(events) {
-            self.tasks.push(
-                crate::task_queue::TaskSource::UserInteraction,
-                Task::ScrollEvents,
-            );
-        }
-    }
-
     // https://drafts.csswg.org/css-animations-1/#events
     fn adopt_animation_events(&mut self) {
         let events = {
@@ -3932,11 +3923,6 @@ impl Document {
                 Task::AnimationEvents,
             );
         }
-    }
-
-    // https://drafts.csswg.org/css-animations-1/#events
-    pub(crate) fn sample_animations(&mut self) {
-        let _passes = self.settle_layout();
     }
 
     fn settle_layout(&mut self) -> Option<u32> {

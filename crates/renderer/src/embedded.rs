@@ -51,13 +51,13 @@ impl EmbeddedRenderer {
         Ok(())
     }
 
-    // https://drafts.csswg.org/css-animations-1/#events
-    fn sample_animations(&mut self) {
-        self.engine.sample_animations();
+    // https://html.spec.whatwg.org/multipage/webappapis.html#rendering-opportunity
+    fn pump_rendering(&mut self) {
+        self.engine.update_rendering_if_due();
     }
 
     pub fn eval(&mut self, source: &str) -> Result<String, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine.eval_in(FrameId::MAIN, source)
     }
 
@@ -66,7 +66,7 @@ impl EmbeddedRenderer {
         source: &str,
         timeout: Option<Duration>,
     ) -> Result<RemoteValue, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine
             .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Page(source), timeout)
     }
@@ -76,13 +76,13 @@ impl EmbeddedRenderer {
         source: &str,
         timeout: Option<Duration>,
     ) -> Result<RemoteValue, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine
             .execute_remote_in(FrameId::MAIN, crate::ScriptSource::Browser(source), timeout)
     }
 
     pub fn eval_in(&mut self, frame: FrameId, source: &str) -> Result<String, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine.eval_in(frame, source)
     }
 
@@ -92,7 +92,7 @@ impl EmbeddedRenderer {
         source: &str,
         timeout: Option<Duration>,
     ) -> Result<RemoteValue, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine
             .execute_remote_in(frame, crate::ScriptSource::Page(source), timeout)
     }
@@ -103,7 +103,7 @@ impl EmbeddedRenderer {
         source: &str,
         timeout: Option<Duration>,
     ) -> Result<RemoteValue, TabError> {
-        self.sample_animations();
+        self.pump_rendering();
         self.engine
             .execute_remote_in(frame, crate::ScriptSource::Browser(source), timeout)
     }

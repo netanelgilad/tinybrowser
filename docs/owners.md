@@ -23,6 +23,7 @@ it (#239).
 | Wall/monotonic time | `net::Clock`/`ClockSource` | an injected clock (`NetworkHost::clock()`) |
 | Task spawning and timers for manager and automation code | `crates/rt` | `spawn`, `JoinHandle`, `sleep`/`sleep_until`/`timeout`; `run_ready`/`next_deadline` drive the wasm executor |
 | Timer queues | `crates/renderer/src/timers.rs` (`TimerQueue`) | schedule/cancel/drain against `runtime.now()` |
+| Rendering opportunities and the "update the rendering" step | `crates/renderer/src/engine/rendering.rs` (`Engine::update_rendering`) | the per-document substeps in `crates/renderer/src/document/rendering.rs`; animation frame callbacks are `crates/renderer/src/js/animation_frames.rs`, never a JS timer |
 | Parser-inserted script scheduling (`defer`, `async`) | `crates/renderer/src/document` (`parser::prepare`, `Document::run_parser_deferred_scripts`) | the script element's node id; never a second deferred list |
 | Blocking network dials | `NetworkHost::dial_blocking` | one `start_dial` + timeout wait helper |
 | Fetch policy | `net::Agent` with `net::Transport` | the transport only feeds bytes (#233) |
