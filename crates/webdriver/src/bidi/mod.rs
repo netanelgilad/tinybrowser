@@ -440,6 +440,7 @@ fn lifecycle_task(
                         "lifecycle broadcast lagged by {skipped} events; resyncing tabs"
                     );
                     state.attach_all_existing_tabs();
+                    realm::ensure_all_realms(&state).await;
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -573,6 +574,7 @@ impl Connection {
             data_collectors: Arc::new(Mutex::new(HashMap::new())),
         });
         state.attach_all_existing_tabs();
+        realm::ensure_all_realms(&state).await;
         let mut tasks = vec![
             lifecycle_task(Arc::clone(&state), lifecycle_rx),
             network_task(Arc::clone(&state), network_rx),
@@ -830,6 +832,7 @@ async fn forward_console_event(
         .collect::<Vec<_>>()
         .join(" ");
     let uc = tab.user_context().clone();
+    let realm = realm::ensure_window_realm(state, tab, FrameId::MAIN).await;
     state
         .emit_or_buffer_log(
             tab_id,
@@ -838,7 +841,7 @@ async fn forward_console_event(
                 "type": "console",
                 "level": bidi_level,
                 "source": {
-                    "realm": state.realms.lock().await.window(tab_id, FrameId::MAIN).0,
+                    "realm": realm,
                     "context": main_ctx,
                     "userContext": uc.as_str(),
                 },
@@ -938,6 +941,7 @@ async fn forward_exception_event(
     let ctx = format_context_id(tab_id, frame);
     let clean_text = text.strip_prefix("Uncaught ").unwrap_or(&text);
     let uc = tab.user_context().clone();
+    let realm = realm::ensure_window_realm(state, tab, frame).await;
     state
         .emit_or_buffer_log(
             tab_id,
@@ -946,7 +950,7 @@ async fn forward_exception_event(
                 "type": "javascript",
                 "level": "error",
                 "source": {
-                    "realm": state.realms.lock().await.window(tab_id, frame).0,
+                    "realm": realm,
                     "context": ctx,
                     "userContext": uc.as_str(),
                 },

@@ -32,6 +32,7 @@ pub(crate) async fn new(state: &Arc<BidiState>, params: &Value) -> BidiResult {
         .map_err(BidiError::session_not_created)?;
     *state.session_id.lock().await = Some(id.clone());
     state.attach_all_existing_tabs();
+    crate::bidi::realm::ensure_all_realms(state).await;
     Ok(json!({
         "sessionId": id,
         "capabilities": capabilities,

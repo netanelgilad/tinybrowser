@@ -46,21 +46,14 @@ async fn resolve_target(
         });
     }
     let ctx = require_str(obj, "context")?;
-    let sandbox = optional_str(obj, "sandbox")?
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let sandbox = optional_str(obj, "sandbox")?.map(str::to_owned);
     let (tab, frame) = resolve_context(state, ctx).await?;
     // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
-    let (realm, created) = {
-        let mut realms = state.realms.lock().await;
-        match sandbox.as_deref() {
-            Some(name) => realms.sandbox(tab.id(), frame, name),
-            None => realms.window(tab.id(), frame),
-        }
+    let realm = match sandbox.as_deref() {
+        Some("") => return Err(BidiError::invalid_argument("sandbox must not be empty")),
+        Some(name) => realm::ensure_sandbox_realm(state, &tab, frame, name).await,
+        None => realm::ensure_window_realm(state, &tab, frame).await,
     };
-    if created {
-        realm::emit_created(state, &tab, frame, &realm, sandbox.as_deref()).await;
-    }
     Ok(ResolvedTarget {
         tab,
         frame,
@@ -642,10 +635,12 @@ pub(crate) async fn get_realms(state: &Arc<BidiState>, params: &Value) -> BidiRe
     let mut realms = Vec::new();
     if let Some(ctx) = filter_ctx {
         let (tab, frame) = resolve_context(state, ctx).await?;
+        realm::ensure_tab_realms(state, &tab, Some(frame)).await;
         realms.extend(realm::tab_realms(state, &tab, Some(frame)).await);
     } else if let Ok(ids) = state.browser.tabs() {
         for id in ids {
             if let Ok(tab) = state.browser.tab(id) {
+                realm::ensure_tab_realms(state, &tab, None).await;
                 realms.extend(realm::tab_realms(state, &tab, None).await);
             }
         }

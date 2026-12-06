@@ -3,10 +3,12 @@
 // https://w3c.github.io/webdriver-bidi/#event-script-realmDestroyed
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use browser::{FrameId, TabHandle, TabId, UserContextId};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 
 use crate::bidi::BidiState;
 use crate::bidi::protocol::event_message;
@@ -33,6 +35,16 @@ pub(crate) struct RealmTarget {
     pub(crate) sandbox: Option<String>,
 }
 
+struct CreatedRealm {
+    realm: String,
+    sandbox: Option<String>,
+}
+
+fn fresh_id(next: &mut u64) -> String {
+    *next += 1;
+    format!("realm-{}", *next)
+}
+
 #[derive(Default)]
 pub(crate) struct RealmRegistry {
     next: u64,
@@ -40,39 +52,67 @@ pub(crate) struct RealmRegistry {
 }
 
 impl RealmRegistry {
-    fn fresh_id(&mut self) -> String {
-        self.next += 1;
-        format!("realm-{}", self.next)
-    }
-
-    pub(crate) fn window(&mut self, tab: TabId, frame: FrameId) -> (String, bool) {
-        if let Some(doc) = self.documents.get(&(tab, frame)) {
-            return (doc.window.clone(), false);
+    fn window_realm_or_create(&mut self, tab: TabId, frame: FrameId) -> (String, bool) {
+        let next = &mut self.next;
+        match self.documents.entry((tab, frame)) {
+            Entry::Occupied(entry) => (entry.get().window.clone(), false),
+            Entry::Vacant(entry) => {
+                let realm = fresh_id(next);
+                entry.insert(DocumentRealms {
+                    window: realm.clone(),
+                    sandboxes: Vec::new(),
+                });
+                (realm, true)
+            }
         }
-        let id = self.fresh_id();
-        self.documents.insert(
-            (tab, frame),
-            DocumentRealms {
-                window: id.clone(),
-                sandboxes: Vec::new(),
-            },
-        );
-        (id, true)
     }
 
     // https://w3c.github.io/webdriver-bidi/#get-or-create-a-sandbox-realm
-    pub(crate) fn sandbox(&mut self, tab: TabId, frame: FrameId, name: &str) -> (String, bool) {
-        let _ = self.window(tab, frame);
-        if let Some(doc) = self.documents.get(&(tab, frame))
-            && let Some((_, id)) = doc.sandboxes.iter().find(|(n, _)| n == name)
+    fn sandbox_realm_or_create(
+        &mut self,
+        tab: TabId,
+        frame: FrameId,
+        name: &str,
+    ) -> (String, Vec<CreatedRealm>) {
+        let next = &mut self.next;
+        let (document, window_created) = match self.documents.entry((tab, frame)) {
+            Entry::Occupied(entry) => (entry.into_mut(), false),
+            Entry::Vacant(entry) => {
+                let window = fresh_id(next);
+                let document = entry.insert(DocumentRealms {
+                    window,
+                    sandboxes: Vec::new(),
+                });
+                (document, true)
+            }
+        };
+        let mut created = Vec::new();
+        if window_created {
+            created.push(CreatedRealm {
+                realm: document.window.clone(),
+                sandbox: None,
+            });
+        }
+        if let Some((_, realm)) = document
+            .sandboxes
+            .iter()
+            .find(|(existing, _)| existing == name)
         {
-            return (id.clone(), false);
+            return (realm.clone(), created);
         }
-        let id = self.fresh_id();
-        if let Some(doc) = self.documents.get_mut(&(tab, frame)) {
-            doc.sandboxes.push((name.to_owned(), id.clone()));
-        }
-        (id, true)
+        let realm = fresh_id(next);
+        document.sandboxes.push((name.to_owned(), realm.clone()));
+        created.push(CreatedRealm {
+            realm: realm.clone(),
+            sandbox: Some(name.to_owned()),
+        });
+        (realm, created)
+    }
+
+    fn window_realm(&self, tab: TabId, frame: FrameId) -> Option<&str> {
+        self.documents
+            .get(&(tab, frame))
+            .map(|document| document.window.as_str())
     }
 
     pub(crate) fn sandboxes(&self, tab: TabId, frame: FrameId) -> Vec<(String, String)> {
@@ -157,7 +197,7 @@ async fn frame_url(tab: &TabHandle, frame: FrameId) -> String {
         .unwrap_or_else(|_| "about:blank".to_owned())
 }
 
-pub(crate) async fn emit_created(
+async fn emit_created(
     state: &Arc<BidiState>,
     tab: &TabHandle,
     frame: FrameId,
@@ -176,7 +216,7 @@ pub(crate) async fn emit_created(
         .await;
 }
 
-pub(crate) async fn emit_destroyed(
+async fn emit_destroyed(
     state: &Arc<BidiState>,
     tab: TabId,
     user_context: &UserContextId,
@@ -194,14 +234,111 @@ pub(crate) async fn emit_destroyed(
     }
 }
 
+trait RealmAnnouncer {
+    async fn created(&self, frame: FrameId, realm: &str, sandbox: Option<&str>);
+}
+
+struct TabAnnouncer<'a> {
+    state: &'a Arc<BidiState>,
+    tab: &'a TabHandle,
+}
+
+impl RealmAnnouncer for TabAnnouncer<'_> {
+    async fn created(&self, frame: FrameId, realm: &str, sandbox: Option<&str>) {
+        emit_created(self.state, self.tab, frame, realm, sandbox).await;
+    }
+}
+
+async fn ensure_window(
+    realms: &Mutex<RealmRegistry>,
+    tab: TabId,
+    frame: FrameId,
+    announcer: &impl RealmAnnouncer,
+) -> String {
+    let (realm, created) = realms.lock().await.window_realm_or_create(tab, frame);
+    if created {
+        announcer.created(frame, &realm, None).await;
+    }
+    realm
+}
+
+async fn ensure_sandbox(
+    realms: &Mutex<RealmRegistry>,
+    tab: TabId,
+    frame: FrameId,
+    name: &str,
+    announcer: &impl RealmAnnouncer,
+) -> String {
+    let (realm, created) = realms
+        .lock()
+        .await
+        .sandbox_realm_or_create(tab, frame, name);
+    for created in created {
+        announcer
+            .created(frame, &created.realm, created.sandbox.as_deref())
+            .await;
+    }
+    realm
+}
+
+pub(crate) async fn ensure_window_realm(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    frame: FrameId,
+) -> String {
+    ensure_window(&state.realms, tab.id(), frame, &TabAnnouncer { state, tab }).await
+}
+
+pub(crate) async fn ensure_sandbox_realm(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    frame: FrameId,
+    name: &str,
+) -> String {
+    ensure_sandbox(
+        &state.realms,
+        tab.id(),
+        frame,
+        name,
+        &TabAnnouncer { state, tab },
+    )
+    .await
+}
+
+pub(crate) async fn ensure_tab_realms(
+    state: &Arc<BidiState>,
+    tab: &TabHandle,
+    only_frame: Option<FrameId>,
+) {
+    let frames = match only_frame {
+        Some(frame) => vec![frame],
+        None => match tab.frames().await {
+            Ok(frames) => frames.into_iter().map(|frame| frame.id).collect(),
+            Err(_) => return,
+        },
+    };
+    for frame in frames {
+        ensure_window_realm(state, tab, frame).await;
+    }
+}
+
+pub(crate) async fn ensure_all_realms(state: &Arc<BidiState>) {
+    let Ok(tab_ids) = state.browser.tabs() else {
+        return;
+    };
+    for tab_id in tab_ids {
+        let Ok(tab) = state.browser.tab(tab_id) else {
+            continue;
+        };
+        ensure_tab_realms(state, &tab, None).await;
+    }
+}
+
 pub(crate) async fn on_tab_created(state: &Arc<BidiState>, tab_id: TabId) {
     let Ok(tab) = state.browser.tab(tab_id) else {
         return;
     };
-    let (realm, created) = state.realms.lock().await.window(tab_id, FrameId::MAIN);
-    if created {
-        emit_created(state, &tab, FrameId::MAIN, &realm, None).await;
-    }
+    ensure_window_realm(state, &tab, FrameId::MAIN).await;
 }
 
 pub(crate) async fn on_tab_closed(
@@ -216,25 +353,20 @@ pub(crate) async fn on_tab_closed(
 // https://html.spec.whatwg.org/multipage/document-lifecycle.html#unload-a-document
 pub(crate) async fn on_document_committed(state: &Arc<BidiState>, tab: &TabHandle, frame: FrameId) {
     let tab_id = tab.id();
-    let (destroyed, realm) = {
+    let destroyed = {
         let mut realms = state.realms.lock().await;
-        let destroyed = if frame == FrameId::MAIN {
+        if frame == FrameId::MAIN {
             realms.remove_tab(tab_id)
         } else {
             realms.remove_frame(tab_id, frame)
-        };
-        let (realm, _) = realms.window(tab_id, frame);
-        (destroyed, realm)
+        }
     };
     emit_destroyed(state, tab_id, tab.user_context(), destroyed).await;
-    emit_created(state, tab, frame, &realm, None).await;
+    ensure_window_realm(state, tab, frame).await;
 }
 
 pub(crate) async fn on_frame_attached(state: &Arc<BidiState>, tab: &TabHandle, frame: FrameId) {
-    let (realm, created) = state.realms.lock().await.window(tab.id(), frame);
-    if created {
-        emit_created(state, tab, frame, &realm, None).await;
-    }
+    ensure_window_realm(state, tab, frame).await;
 }
 
 pub(crate) async fn on_frame_detached(state: &Arc<BidiState>, tab: &TabHandle, frame: FrameId) {
@@ -254,16 +386,18 @@ pub(crate) async fn tab_realms(
             |frames| frames.into_iter().map(|f| (f.id, f.url)).collect(),
         ),
     };
+    let realms = state.realms.lock().await;
     let mut out = Vec::new();
-    let mut realms = state.realms.lock().await;
     for (frame, url) in frames {
-        let (window, _) = realms.window(tab.id(), frame);
+        let Some(window) = realms.window_realm(tab.id(), frame) else {
+            continue;
+        };
         out.push(window_realm_info(
             tab.id(),
             frame,
             tab.user_context(),
             &url,
-            &window,
+            window,
             None,
         ));
         for (name, id) in realms.sandboxes(tab.id(), frame) {
@@ -296,22 +430,40 @@ pub(crate) async fn emit_existing(state: &Arc<BidiState>, tabs: &[TabId]) {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Recorder {
+        created: std::cell::RefCell<Vec<(FrameId, String, Option<String>)>>,
+    }
+
+    impl Recorder {
+        fn take(&self) -> Vec<(FrameId, String, Option<String>)> {
+            std::mem::take(&mut *self.created.borrow_mut())
+        }
+    }
+
+    impl RealmAnnouncer for Recorder {
+        async fn created(&self, frame: FrameId, realm: &str, sandbox: Option<&str>) {
+            self.created
+                .borrow_mut()
+                .push((frame, realm.to_owned(), sandbox.map(str::to_owned)));
+        }
+    }
+
     #[test]
     fn new_document_gets_fresh_realm_ids() {
         let tab = TabId::new(1);
         let mut reg = RealmRegistry::default();
-        let (first, created) = reg.window(tab, FrameId::MAIN);
+        let (first, created) = reg.window_realm_or_create(tab, FrameId::MAIN);
         assert!(created);
-        let (sandbox, created) = reg.sandbox(tab, FrameId::MAIN, "s");
-        assert!(created);
-        assert_eq!(
-            reg.sandbox(tab, FrameId::MAIN, "s"),
-            (sandbox.clone(), false)
-        );
+        let (sandbox, created) = reg.sandbox_realm_or_create(tab, FrameId::MAIN, "s");
+        assert_eq!(created.len(), 1);
+        let (again, created) = reg.sandbox_realm_or_create(tab, FrameId::MAIN, "s");
+        assert_eq!(again, sandbox);
+        assert!(created.is_empty());
         let destroyed = reg.remove_tab(tab);
         assert_eq!(destroyed, vec![first.clone(), sandbox]);
         assert!(reg.resolve(&first).is_none());
-        let (second, created) = reg.window(tab, FrameId::MAIN);
+        let (second, created) = reg.window_realm_or_create(tab, FrameId::MAIN);
         assert!(created);
         assert_ne!(first, second);
     }
@@ -321,8 +473,8 @@ mod tests {
         let tab = TabId::new(2);
         let frame = FrameId::new(5);
         let mut reg = RealmRegistry::default();
-        let (window, _) = reg.window(tab, frame);
-        let (sandbox, _) = reg.sandbox(tab, frame, "box");
+        let (window, _) = reg.window_realm_or_create(tab, frame);
+        let (sandbox, _) = reg.sandbox_realm_or_create(tab, frame, "box");
         assert_eq!(
             reg.resolve(&window),
             Some(RealmTarget {
@@ -346,10 +498,65 @@ mod tests {
     fn remove_tab_reports_child_frames_before_top_level() {
         let tab = TabId::new(3);
         let mut reg = RealmRegistry::default();
-        let (top, _) = reg.window(tab, FrameId::MAIN);
-        let (child, _) = reg.window(tab, FrameId::new(9));
-        let other = reg.window(TabId::new(4), FrameId::MAIN).0;
+        let (top, _) = reg.window_realm_or_create(tab, FrameId::MAIN);
+        let (child, _) = reg.window_realm_or_create(tab, FrameId::new(9));
+        let other = reg.window_realm_or_create(TabId::new(4), FrameId::MAIN).0;
         assert_eq!(reg.remove_tab(tab), vec![child, top]);
         assert!(reg.resolve(&other).is_some());
+    }
+
+    #[tokio::test]
+    async fn window_realm_is_announced_once_per_creation() {
+        let tab = TabId::new(11);
+        let frame = FrameId::MAIN;
+        let realms = Mutex::new(RealmRegistry::default());
+        let recorder = Recorder::default();
+
+        let first = ensure_window(&realms, tab, frame, &recorder).await;
+        assert_eq!(recorder.take(), vec![(frame, first.clone(), None)]);
+
+        let second = ensure_window(&realms, tab, frame, &recorder).await;
+        assert_eq!(second, first);
+        assert_eq!(recorder.take(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn sandbox_realm_announces_new_window_before_itself() {
+        let tab = TabId::new(12);
+        let frame = FrameId::new(7);
+        let realms = Mutex::new(RealmRegistry::default());
+        let recorder = Recorder::default();
+
+        let sandbox = ensure_sandbox(&realms, tab, frame, "box", &recorder).await;
+        let events = recorder.take();
+        assert_eq!(events.len(), 2);
+        let order: Vec<Option<String>> = events
+            .iter()
+            .map(|(_, _, sandbox)| sandbox.clone())
+            .collect();
+        assert_eq!(order, vec![None, Some("box".to_owned())]);
+        let window = realms
+            .lock()
+            .await
+            .window_realm(tab, frame)
+            .map(str::to_owned);
+        assert_eq!(
+            events
+                .iter()
+                .find(|(_, _, sandbox)| sandbox.is_none())
+                .map(|(_, realm, _)| realm.clone()),
+            window
+        );
+        assert_eq!(
+            events
+                .iter()
+                .find(|(_, _, sandbox)| sandbox.is_some())
+                .map(|(_, realm, _)| realm.clone()),
+            Some(sandbox.clone())
+        );
+
+        let again = ensure_sandbox(&realms, tab, frame, "box", &recorder).await;
+        assert_eq!(again, sandbox);
+        assert_eq!(recorder.take(), Vec::new());
     }
 }
