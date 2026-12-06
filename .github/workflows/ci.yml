@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       harness-chunks:
-        description: In-process chunk jobs; ~4 vCPUs each.
+        description: In-process chunk jobs; each runs 4 shards on 4 vCPUs.
         type: string
-        default: "14"
+        default: "4"
       webdriver-chunks:
-        description: WebDriver chunk jobs; harness + WebDriver must total <= 20.
+        description: WebDriver chunk jobs; harness + webdriver must total <= 20.
         type: string
-        default: "6"
+        default: "4"
       test-types:
         description: Space-separated wptrunner test types for the WebDriver lane; stays last (nargs).
         type: string
@@ -37,8 +37,9 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_WPT_DEBUG: "line-tables-only"
   OPENSSL_NO_VENDOR: "1"
-  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '14' }}
-  WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '6' }}
+  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '4' }}
+  WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '4' }}
+  WPT_SHARDS_PER_CHUNK: "4"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
   WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
 
@@ -409,6 +410,10 @@ jobs:
           name: wpt-harness-bin
       - uses: actions/download-artifact@v8
         with:
+          name: wpt-report-bin
+          path: bin
+      - uses: actions/download-artifact@v8
+        with:
           name: wpt-manifest
           path: wpt-manifest
       - name: Shared manifest
@@ -423,14 +428,17 @@ jobs:
         env:
           REPORT: ${{ github.workspace }}/wpt-report-harness-${{ matrix.chunk }}.json
           RAW: ${{ github.workspace }}/wpt-harness-${{ matrix.chunk }}.log
+          WPT_REPORT_BIN: ${{ github.workspace }}/bin/wpt-report
         run: |
           set -euo pipefail
-          chmod +x wpt-harness
+          chmod +x wpt-harness bin/wpt-report
+          first=$(( (${{ matrix.chunk }} - 1) * WPT_SHARDS_PER_CHUNK + 1 ))
+          last=$(( ${{ matrix.chunk }} * WPT_SHARDS_PER_CHUNK ))
           python3 tools/wpt/cli.py run in-process / \
             --fast-binary "$PWD/wpt-harness" \
             --jobs 1 \
-            --total-chunks "$WPT_HARNESS_CHUNKS" \
-            --this-chunk "${{ matrix.chunk }}" \
+            --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
+            --shard "$first-$last" \
             --report "$REPORT" 2>&1 | tee "$RAW"
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
@@ -501,14 +509,15 @@ jobs:
             exit 1
           fi
           python3 tools/wpt/cli.py run webdriver --binary "$BINARY" \
-            --exclude-in-process -- \
+            --exclude-in-process \
+            --shard "${{ matrix.chunk }}" \
+            --shards "$WPT_WEBDRIVER_CHUNKS" \
+            -- \
             --no-manifest-update \
             --log-wptreport "$REPORT" \
             --log-raw "$RAW" \
             --no-fail-on-unexpected \
             --processes 4 \
-            --total-chunks "$WPT_WEBDRIVER_CHUNKS" \
-            --this-chunk "${{ matrix.chunk }}" \
             "${excludes[@]}" \
             --test-types "${types[@]}"
       - uses: actions/upload-artifact@v7

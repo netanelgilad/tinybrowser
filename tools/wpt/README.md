@@ -2,7 +2,7 @@
 
 `tools/wpt/cli.py` is the whole harness. `python3 tools/wpt/cli.py --help`
 lists its subcommands: `run in-process`, `run webdriver`, `run test262`,
-`score`, `merge`, and the rest.
+`score`, `merge`, `timings`, and the rest.
 
 It needs a dev-shell Python, so call it through `nix develop --command`. Every
 run builds the wpt-profile binary with cargo. Use `--binary PATH` to run a
@@ -94,7 +94,9 @@ cannot render (service worker, shared worker, module, shadow realm).
 
 `--total-chunks N --this-chunk K` splits by a hash of the test's source path.
 That keeps every variant of one source together and spreads the work evenly.
-The CI chunk counts are balanced by test count.
+CI uses `--shards N --shard FIRST-LAST` instead: the same selection is split
+by measured duration into N path sets, and one job runs several sets at once
+(see "CI shards" below).
 
 ## Reftests in-process
 
@@ -153,12 +155,40 @@ One process does not run a whole chunk. The engine keeps ~5 MB per file alive
 windows of 600 files and starts a fresh harness process for each. The journal
 carries the verdicts across windows, so a window boundary re-runs nothing and
 loses nothing. The window is a memory bound, not a result cache. Every file
-still runs exactly once per invocation.
+still runs exactly once per invocation. A sharded run divides that window by
+the number of shards a job runs at once, so four harness processes still stay
+inside one runner's memory.
 
 Known gap: an async listener that leaves a host object borrowed makes rquickjs
 panic with `AlreadyBorrowed` in `Class::borrow_mut`. rquickjs converts that
 panic into a script exception, so the run still finishes and writes its report.
 It is an engine re-entrancy bug to fix, not a harness one.
+
+## CI shards
+
+CI has a fixed runner budget, so each job keeps all of its CPUs busy instead
+of owning one chunk. `--shards N` splits a lane's selection into N path sets
+of similar modelled wall time; `--shard FIRST-LAST` runs the named ones. The
+in-process lane runs them in parallel threads inside one cli process, each with
+its own harness process, journal, and report, then merges the reports with
+`wpt-report merge`. The WebDriver lane runs one shard per job by writing an
+`--include-file` for wptrunner.
+
+The weights come from `tools/wpt/timing.json.gz`, a checked-in table built from
+one scored run by `cli.py timings --in-process REPORT... --webdriver REPORT...`.
+Only tests that take at least a second are listed; everything else gets that
+lane's average fast test. A test missing from the table (a new WPT directory, a
+bumped pin) therefore still has a weight and is still run: weights decide
+balance only, never membership. Use the `wpt-report-*` artifacts for the
+command; `wpt-merged`'s `merged.json` has no lane labels.
+
+The split is a tree cut: a directory heavier than the target share becomes its
+children plus the tests that sit directly in it. The leaves are packed
+longest-first into the lightest shard. A shard is therefore a list of directory
+prefixes and exact test URLs. Every job computes the plan from its own listing
+(`wpt-harness --list` or `wptrunner --list-tests-json`), so all jobs agree, and
+`run in-process` re-lists each shard before running it and refuses to start
+when the plan and the checkout disagree.
 
 ## Serving files
 

@@ -35,5 +35,6 @@ it (#239).
 | Wasm host contract | `crates/wasm/wit/browser.wit` | one `WireRequest` per `host.start-fetch`; policy stays in `net` |
 | WPT timeout policy | `tools/wpt/timeouts.py` | flags from `cli.py` |
 | WPT test selection | `tools/wpt-harness/src/suite.rs` (manifest) | — |
+| WPT shard planning and timing table | `tools/wpt/sharding.py` | `cli.py run --shards`, `cli.py timings` |
 | WPT response metadata | `tools/wpt-harness/src/{services,wrapper,template}.rs` | — |
 | WPT report, verdict, record, publish & website TS types | `tools/wpt-report` | `tools/wpt/results.py` delegates; `apps/website/src/lib/record-types.ts` generated |
