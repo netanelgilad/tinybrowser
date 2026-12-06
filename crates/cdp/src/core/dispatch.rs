@@ -6,8 +6,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     AxNode, AxPropertyValue, AxTreeOptions, BrowserHandle, CookieFilter, CookieRecord,
     CookieSameSite, DEFAULT_VIEWPORT, DeviceScaleFactor, DirectCookie, DomNode, DomReply,
-    DomRequest, FrameId, FrameInfo, RemoteValue, ScreenshotFormat, ScreenshotRequest, TabError,
-    TabEvent, TabHandle, TabId, UserContextId, Viewport,
+    DomRequest, FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotFormat, ScreenshotRequest,
+    TabError, TabEvent, TabHandle, TabId, UserContextId, Viewport,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -834,11 +834,9 @@ pub(crate) async fn run_script(
         ScriptMethod::GetResourceTree => frame_tree(tab, true).await,
         ScriptMethod::GetLayoutMetrics => layout_metrics(tab).await,
         ScriptMethod::Reload => {
-            let url = tab
-                .document_url()
+            tab.reload()
                 .await
                 .map_err(|error| DispatchError::Failed(error.to_string()))?;
-            open_url(tab, &url).await?;
             Ok(json!({}))
         }
         ScriptMethod::AddScriptToEvaluateOnNewDocument => add_init_script(params, tab).await,
@@ -2380,7 +2378,7 @@ pub(crate) async fn wait_for_navigation(
     }
 }
 
-pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<(), DispatchError> {
+pub(crate) async fn open_url(tab: &TabHandle, url: &str) -> Result<GotoOutcome, DispatchError> {
     open_url_with_referrer(tab, url, None).await
 }
 
@@ -2388,12 +2386,12 @@ pub(crate) async fn open_url_with_referrer(
     tab: &TabHandle,
     url: &str,
     referrer: Option<&str>,
-) -> Result<(), DispatchError> {
+) -> Result<GotoOutcome, DispatchError> {
     if url.is_empty() {
         tab.load_html("<!doctype html><title></title>")
             .await
             .map_err(|err| DispatchError::Failed(err.to_string()))?;
-        return Ok(());
+        return Ok(GotoOutcome::CrossDocument);
     }
     tab.goto_with_referrer(url, referrer)
         .await
@@ -2402,8 +2400,7 @@ pub(crate) async fn open_url_with_referrer(
                 DispatchError::Failed("Cannot navigate to invalid URL".to_owned())
             }
             other => DispatchError::Failed(other.to_string()),
-        })?;
-    Ok(())
+        })
 }
 
 pub(crate) fn arguments_expression(arguments: &[CallArgument]) -> String {

@@ -8,9 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use browser::{
     ActivePromptInfo, AutomationSession, BrowserHandle, BrowserLifecycleEvent, ConsoleLevel,
-    ExecuteScriptOptions, FrameId, InterceptDecision, InterceptId, InterceptPhase, InterceptScope,
-    NetworkEvent, NetworkRequestId, PromptBehavior, PromptBehaviorMap, PromptEvent, RemoteValue,
-    RunUntilJsTrueOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
+    ExecuteScriptOptions, FrameId, GotoOutcome, InterceptDecision, InterceptId, InterceptPhase,
+    InterceptScope, NetworkEvent, NetworkRequestId, PromptBehavior, PromptBehaviorMap, PromptEvent,
+    RemoteValue, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId, UrlPattern, UserContextId,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
@@ -2168,7 +2168,7 @@ impl Session {
                 .await
                 .map_err(|err| DispatchError::Failed(err.to_string()))
         } else {
-            open_url(&tab, url).await
+            open_url(&tab, url).await.map(|_outcome| ())
         };
         if let Err(error) = open_result {
             let _result = self.browser.close_tab(tab.id()).await;
@@ -2314,13 +2314,16 @@ impl Session {
             params.url.as_str()
         };
         let frame_id = tab.id().to_string();
-        let loader_id = self.next_loader_id();
-        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
-        self.loader_ids.insert(tab.id(), loader_id.clone());
         let events = tab
             .subscribe()
             .map_err(|error| DispatchError::Failed(error.to_string()))?;
-        open_url_with_referrer(tab, url, params.referrer.as_deref()).await?;
+        let outcome = open_url_with_referrer(tab, url, params.referrer.as_deref()).await?;
+        if outcome == GotoOutcome::Fragment {
+            return Ok(DispatchResult::Immediate(json!({ "frameId": frame_id })));
+        }
+        let loader_id = self.next_loader_id();
+        // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-frameNavigated
+        self.loader_ids.insert(tab.id(), loader_id.clone());
         let req_id = request_id.clone();
         let session = session.map(str::to_owned);
         self.defer(async move {
