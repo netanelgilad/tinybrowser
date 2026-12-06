@@ -23,7 +23,8 @@ mod storage;
 mod wire;
 
 pub use actor::{
-    ExecuteScriptOptions, NavigationFailure, RunUntilJsTrueOptions, TabEvent, TabHandle, TabId,
+    ExecuteScriptOptions, GotoOutcome, NavigationFailure, RunUntilJsTrueOptions, TabEvent,
+    TabHandle, TabId,
 };
 pub use automation::{AutomationSession, AutomationSessionId};
 pub use browser::{

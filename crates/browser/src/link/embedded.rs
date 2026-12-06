@@ -317,7 +317,7 @@ mod tests {
     use tokio::task::LocalSet;
 
     use super::EmbeddedCarrier;
-    use crate::actor::{ExecuteScriptOptions, RunUntilJsTrueOptions};
+    use crate::actor::{ExecuteScriptOptions, GotoOutcome, RunUntilJsTrueOptions, TabEvent};
     use crate::browser::{Browser, BrowserOptions};
     use crate::carrier::{RendererCarrier, RendererLink};
     use crate::exchange::{Frame, RequestId};
@@ -736,5 +736,91 @@ mod tests {
             completed.is_ok(),
             "the synchronous prompt handler deadlocked or was ignored"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fragment_goto_is_reported_and_reload_remounts_a_hashed_document() {
+        let local = LocalSet::new();
+        let _entered = local.enter();
+        let completed = rt::timeout(
+            Duration::from_secs(60),
+            local.run_until(async {
+                let browser = open(Arc::new(EmbeddedCarrier::new()));
+                let tab = browser.handle().create_tab().await.expect("tab");
+                assert_eq!(
+                    tab.goto("https://example.test/a#first")
+                        .await
+                        .expect("first page"),
+                    GotoOutcome::CrossDocument
+                );
+                assert!(
+                    tab.run_until_load_timeout(Duration::from_secs(10))
+                        .await
+                        .expect("first load"),
+                    "the first document loads"
+                );
+                let first = tab
+                    .document_generation(FrameId::MAIN)
+                    .await
+                    .expect("first generation");
+
+                tab.reload().await.expect("reload");
+                assert!(
+                    tab.run_until_load_timeout(Duration::from_secs(10))
+                        .await
+                        .expect("reload load"),
+                    "reload on a hashed URL loads a new document"
+                );
+                assert!(
+                    tab.document_generation(FrameId::MAIN)
+                        .await
+                        .expect("reload generation")
+                        > first,
+                    "reload remounts the document"
+                );
+                assert_eq!(
+                    tab.document_url().await.expect("reload url"),
+                    "https://example.test/a#first",
+                    "reload keeps the fragment"
+                );
+
+                let mut events = tab.subscribe().expect("events");
+                assert_eq!(
+                    tab.goto("https://example.test/a#second")
+                        .await
+                        .expect("fragment page"),
+                    GotoOutcome::Fragment
+                );
+                rt::timeout(Duration::from_secs(10), async {
+                    loop {
+                        match events.recv().await {
+                            Some(TabEvent::SameDocumentNavigation { frame, .. })
+                                if frame == FrameId::MAIN =>
+                            {
+                                break;
+                            }
+                            Some(_) => {}
+                            None => panic!("events closed before the fragment navigation"),
+                        }
+                    }
+                })
+                .await
+                .expect("the fragment navigation is reported");
+                assert_eq!(
+                    tab.document_url().await.expect("fragment url"),
+                    "https://example.test/a#second"
+                );
+                assert!(
+                    tab.document_generation(FrameId::MAIN)
+                        .await
+                        .expect("fragment generation")
+                        > first,
+                    "a fragment navigation keeps the reloaded document"
+                );
+                browser.close().await.expect("browser closes");
+            }),
+        )
+        .await;
+        assert!(completed.is_ok(), "the fragment navigation or reload hung");
     }
 }

@@ -46,6 +46,13 @@ pub(crate) fn log_url(url: &Url) -> String {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct TabId(u64);
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GotoOutcome {
+    CrossDocument,
+    Fragment,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavigationFailure {
     Aborted,
@@ -203,7 +210,7 @@ enum Command {
     },
     Goto {
         request: GotoRequest,
-        reply: ReplySender<()>,
+        reply: ReplySender<GotoOutcome>,
     },
     Execute {
         frame: FrameId,
@@ -431,7 +438,7 @@ impl TabHandle {
         .await
     }
 
-    pub async fn goto(&self, url: &str) -> Result<(), TabError> {
+    pub async fn goto(&self, url: &str) -> Result<GotoOutcome, TabError> {
         self.goto_with_referrer(url, None).await
     }
 
@@ -440,7 +447,7 @@ impl TabHandle {
         &self,
         url: &str,
         referrer: Option<&str>,
-    ) -> Result<(), TabError> {
+    ) -> Result<GotoOutcome, TabError> {
         let initiator = referrer
             .and_then(|spec| Url::parse(spec).ok())
             .map(|referrer_url| NavigationInitiator {
@@ -464,7 +471,7 @@ impl TabHandle {
         &self,
         url: &str,
         initiator: NavigationInitiator,
-    ) -> Result<(), TabError> {
+    ) -> Result<GotoOutcome, TabError> {
         self.ask(|reply| Command::Goto {
             request: GotoRequest {
                 url: url.to_owned(),
@@ -1134,7 +1141,7 @@ impl Tab {
             return self.mount_local(None, url, html, tab).await;
         }
         if self.document_url != url {
-            self.goto(url.as_str(), None)?;
+            self.begin_navigation(url, None);
             self.traversal = Some(current);
         }
         Ok(())
@@ -1215,8 +1222,7 @@ impl Tab {
         }
     }
 
-    fn goto(&mut self, spec: &str, initiator: Option<NavigationInitiator>) -> Result<(), TabError> {
-        let url = self.resolve_url(spec)?;
+    fn begin_navigation(&mut self, url: Url, initiator: Option<NavigationInitiator>) {
         self.traversal = None;
         self.nav_epoch = self.nav_epoch.saturating_add(1);
         let epoch = self.nav_epoch;
@@ -1227,36 +1233,38 @@ impl Tab {
             epoch,
             submitted: false,
         });
-        Ok(())
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationStarted
     // https://w3c.github.io/webdriver-bidi/#event-browsingContext-navigationFailed
-    async fn goto_command(&mut self, request: GotoRequest) -> Result<(), TabError> {
-        if let Ok(url) = self.resolve_url(&request.url)
-            && self.navigates_to_fragment(&url)
-        {
-            return self
-                .renderer_request(RendererCommand::NavigateFragment {
+    async fn goto_command(&mut self, request: GotoRequest) -> Result<GotoOutcome, TabError> {
+        let url = match self.resolve_url(&request.url) {
+            Ok(url) => url,
+            Err(ResolveUrlError::Invalid) => {
+                return Err(TabError::InvalidUrl { spec: request.url });
+            }
+            Err(ResolveUrlError::Unsupported(url)) => {
+                self.record_event(TabEvent::NavigationBegan {
+                    frame: FrameId::MAIN,
                     url: url.to_string(),
                 })
-                .await
-                .and_then(reply_unit);
-        }
-        let result = self.goto(&request.url, request.initiator);
-        if let Err(TabError::InvalidUrl { spec }) = &result
-            && let Ok(url) = Url::parse(spec).or_else(|_| self.document_url.join(spec))
-        {
-            self.record_event(TabEvent::NavigationBegan {
-                frame: FrameId::MAIN,
+                .await;
+                self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
+                    .await;
+                return Err(TabError::InvalidUrl { spec: request.url });
+            }
+        };
+        if self.navigates_to_fragment(&url) {
+            self.renderer_request(RendererCommand::NavigateFragment {
                 url: url.to_string(),
             })
-            .await;
-            self.record_event(TabEvent::NavigationFailed(NavigationFailure::Failed))
-                .await;
+            .await
+            .and_then(reply_unit)?;
+            return Ok(GotoOutcome::Fragment);
         }
-        result
+        self.begin_navigation(url, request.initiator);
+        Ok(GotoOutcome::CrossDocument)
     }
 
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
@@ -1271,16 +1279,15 @@ impl Tab {
         current == target
     }
 
-    fn resolve_url(&self, spec: &str) -> Result<Url, TabError> {
+    fn resolve_url(&self, spec: &str) -> Result<Url, ResolveUrlError> {
         let url = Url::parse(spec)
             .or_else(|_| self.document_url.join(spec))
-            .map_err(|_| TabError::InvalidUrl { spec: spec.into() })?;
-        if !(matches!(url.scheme(), "http" | "https" | "data" | "blob")
-            || (url.scheme() == "about" && url.path() == "blank"))
-        {
-            return Err(TabError::InvalidUrl { spec: spec.into() });
+            .map_err(|_| ResolveUrlError::Invalid)?;
+        if supported_navigation_scheme(&url) {
+            Ok(url)
+        } else {
+            Err(ResolveUrlError::Unsupported(url))
         }
-        Ok(url)
     }
 
     async fn ensure_renderer(&mut self, site: &Site) -> Result<(), TabError> {
@@ -2393,9 +2400,8 @@ impl Tab {
                 self.traverse_local(entry, url, html).await?;
             } else {
                 main_reloads = true;
-                if self.goto(url.as_str(), None).is_ok() {
-                    self.traversal = Some(entry);
-                }
+                self.begin_navigation(url, None);
+                self.traversal = Some(entry);
             }
         }
         for (frame, entry, same_document) in child_moves {
@@ -2461,9 +2467,8 @@ impl Tab {
                 };
                 return self.mount_local(None, url, html, tab).await;
             }
-            if self.goto(url.as_str(), None).is_ok() {
-                self.traversal = Some(entry);
-            }
+            self.begin_navigation(url, None);
+            self.traversal = Some(entry);
             return Ok(());
         }
         let Some(entry) = self.history.active_entry(frame) else {
@@ -2687,7 +2692,6 @@ impl Command {
             Command::LoadHtml { reply, .. }
             | Command::LoadHtmlAt { reply, .. }
             | Command::ImportHistory { reply, .. }
-            | Command::Goto { reply, .. }
             | Command::RemoveInitScript { reply, .. }
             | Command::SetViewport { reply, .. }
             | Command::SetIdentity { reply, .. }
@@ -2695,6 +2699,7 @@ impl Command {
             | Command::SyncIdentity { reply }
             | Command::SetExtraHeaders { reply, .. }
             | Command::AddBinding { reply, .. } => reply.is_closed(),
+            Command::Goto { reply, .. } => reply.is_closed(),
             Command::AdoptRenderer { reply, .. } => reply.is_closed(),
             Command::Execute { reply, .. } => reply.is_closed(),
             Command::Evaluate(evaluate) => evaluate.reply.is_closed(),
@@ -3258,6 +3263,19 @@ async fn cancel_renderer_waiter(tab: &mut Tab, waiter: &Waiter) {
             .renderer_request(RendererCommand::CancelWait { id })
             .await;
     }
+}
+
+// https://url.spec.whatwg.org/#concept-url-parser
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+enum ResolveUrlError {
+    Invalid,
+    Unsupported(Url),
+}
+
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate
+fn supported_navigation_scheme(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "data" | "blob")
+        || (url.scheme() == "about" && url.path() == "blank")
 }
 
 fn renderer_unavailable(message: &str) -> TabError {
