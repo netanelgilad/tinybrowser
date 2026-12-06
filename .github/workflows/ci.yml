@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       harness-chunks:
@@ -24,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -54,20 +57,38 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" != "push" || -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+          run_all() {
             echo "playwright=true" >> "$GITHUB_OUTPUT"
             echo "wpt=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! files="$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.files[].filename')"; then
-            echo "::warning::could not compare $BEFORE...$AFTER; running all suites"
-            echo "playwright=true" >> "$GITHUB_OUTPUT"
-            echo "wpt=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          }
+          case "$EVENT_NAME" in
+            push)
+              if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+                run_all
+                exit 0
+              fi
+              if ! files="$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" --paginate --jq '.files[].filename')"; then
+                echo "::warning::could not compare $BEFORE...$AFTER; running all suites"
+                run_all
+                exit 0
+              fi
+              ;;
+            pull_request)
+              if ! files="$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')"; then
+                echo "::warning::could not list the files of pull request $PR_NUMBER; running all suites"
+                run_all
+                exit 0
+              fi
+              ;;
+            *)
+              run_all
+              exit 0
+              ;;
+          esac
           pw=false
           wpt=false
           while IFS= read -r f; do
@@ -251,11 +272,14 @@ jobs:
         with:
           components: rust-src clippy
           sccache: "false"
-      - name: Clippy and sandbox tests
+      - name: Clippy
         shell: bash
         run: |
           cargo clippy -p browser --all-targets -- -D warnings
-          cargo test -p browser -- child::sandbox --nocapture
+          cargo clippy -p tinybrowser --all-targets -- -D warnings
+      - name: Sandbox tests
+        shell: bash
+        run: cargo test -p browser -- child::sandbox --nocapture
 
   playwright:
     name: playwright
@@ -645,6 +669,43 @@ jobs:
             summary.txt
           if-no-files-found: warn
           retention-days: 7
+      - name: Regression report against the published history (report only)
+        if: ${{ !cancelled() && (github.event_name != 'push' || github.ref != 'refs/heads/main') }}
+        run: |
+          set -uo pipefail
+          if [[ ! -f run.json ]]; then
+            echo "::warning::no run.json (the merge did not finish); skipping the regression report"
+            exit 0
+          fi
+          scratch="$RUNNER_TEMP/wpt-results"
+          rm -rf "$scratch"
+          if ! git clone --quiet --depth 1 \
+            https://github.com/tinybrowser-dev/tinybrowser-wpt-results.git "$scratch"; then
+            echo "::warning::could not clone the WPT results history; skipping the regression report"
+            exit 0
+          fi
+          set +e
+          publish="$(python3 tools/wpt/cli.py publish \
+            --record run.json --data "$scratch" --sha "$GITHUB_SHA" 2>&1)"
+          publish_status=$?
+          set -e
+          report=""
+          if [[ "$publish_status" -eq 0 ]]; then
+            report="$(python3 tools/wpt/cli.py summary --data "$scratch" 2>&1)"
+          fi
+          {
+            echo
+            echo "## WPT regressions (report only, not a check result)"
+            echo
+            echo '```'
+            if [[ -n "$publish" ]]; then
+              printf '%s\n' "$publish"
+            fi
+            if [[ -n "$report" ]]; then
+              printf '%s\n' "$report"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/create-github-app-token@v3
         id: app-token
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && github.event_name == 'push' }}

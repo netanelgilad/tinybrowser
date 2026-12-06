@@ -221,8 +221,14 @@ and a JSON member that size would make every commit huge. Publish also gives
 every index point at the current WPT revision the same corpus denominator. An
 older point then cannot show a fall that only changed the denominator. A WPT pin
 bump makes the diff incomparable, and publish says so instead of reporting
-phantom fixes. The `CI` workflow publishes this on a push to `main` and commits
-the result to `tinybrowser-dev/tinybrowser-wpt-results`.
+phantom fixes.
+
+`.github/workflows/ci.yml` runs on pull requests to `main` and on pushes to
+`main`. A push to `main` publishes this record and commits the result to
+`tinybrowser-dev/tinybrowser-wpt-results`. A pull request runs the same
+publisher into a scratch clone of that repository and appends the regression
+summary to the job summary; the pull request report never fails the check and
+never pushes. Pull requests from forks get a read-only token and no secrets.
 
 ## Timeouts
 

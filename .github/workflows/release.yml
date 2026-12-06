@@ -3,6 +3,14 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - tools/package-release
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - build.rs
+      - Cargo.toml
   workflow_dispatch:
 
 permissions:
@@ -10,7 +18,7 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_INCREMENTAL: "0"
