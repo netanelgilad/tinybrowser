@@ -23,6 +23,7 @@ const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
 pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
+    turn_budget: std::time::Duration,
 }
 
 impl Default for EmbeddedCarrier {
@@ -36,7 +37,17 @@ impl EmbeddedCarrier {
     pub const fn new() -> Self {
         Self {
             prompt_handler: None,
+            turn_budget: renderer::TURN_SCRIPT_BUDGET,
         }
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    // An embedding host that drives the clock itself has to regain control
+    // before one page turn ends; cap a single script turn at that host's budget.
+    #[must_use]
+    pub const fn with_turn_budget(mut self, turn_budget: std::time::Duration) -> Self {
+        self.turn_budget = turn_budget;
+        self
     }
 
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#simple-dialogs
@@ -64,6 +75,7 @@ impl RendererCarrier for EmbeddedCarrier {
         &self,
         kill: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = io::Result<RendererLink>> + Send + '_>> {
+        let turn_budget = self.turn_budget;
         Box::pin(async move {
             let (to_renderer, to_renderer_rx) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
             let (from_renderer_tx, from_renderer) = exchange::pair(FRAME_CAPACITY, FRAME_CAPACITY);
@@ -78,6 +90,7 @@ impl RendererCarrier for EmbeddedCarrier {
                 Arc::new(Notify::new()),
                 kill,
                 broken,
+                turn_budget,
             ));
             Ok(RendererLink {
                 to_renderer,
@@ -199,6 +212,7 @@ async fn drive(
     wake: Arc<Notify>,
     mut kill: watch::Receiver<bool>,
     broken: watch::Sender<bool>,
+    turn_budget: std::time::Duration,
 ) {
     let Ok(services) = services.await else {
         let _ = broken.send(true);
@@ -216,7 +230,8 @@ async fn drive(
         Arc::clone(&stop),
         Arc::clone(&wake),
         Arc::clone(&client) as Arc<dyn HostClient>,
-    );
+    )
+    .with_turn_budget(turn_budget);
     let mut out = |message| from_renderer.try_send(message).is_ok();
     let _ready = from_renderer.try_send(Frame::Notify(RendererNotice::Ready));
     // https://w3c.github.io/hr-time/#dfn-monotonic-clock
@@ -232,6 +247,9 @@ async fn drive(
             break;
         }
         let alive = if pumped.ran {
+            // A busy page keeps `pumped.ran` true forever. Yield so timers, host
+            // commands, and the clock driver get a turn between page slices.
+            tokio::task::yield_now().await;
             match poll_frame(&mut inbox, &mut kill).await {
                 Polled::Frame(Some(frame)) => route(frame, &mut session, &client, &mut out),
                 Polled::Frame(None) | Polled::Killed => false,

@@ -493,6 +493,9 @@ pub(crate) struct Session {
     stop: Arc<Stop>,
     wake: Arc<Notify>,
     client: Arc<dyn HostClient>,
+    // A host that must regain control sooner than one page turn (the WPT lane)
+    // pins the wall-clock budget of a single script turn here.
+    turn_budget: Duration,
 }
 
 impl Session {
@@ -508,7 +511,13 @@ impl Session {
             stop,
             wake,
             client,
+            turn_budget: TURN_SCRIPT_BUDGET,
         }
+    }
+
+    pub(crate) fn with_turn_budget(mut self, turn_budget: Duration) -> Self {
+        self.turn_budget = turn_budget;
+        self
     }
 
     pub(crate) fn handle(
@@ -620,7 +629,7 @@ impl Session {
     ) -> Pump {
         self.drain_pending_windows();
         let yield_deadline = now + DRAIN_SLICE;
-        let script_deadline = now + TURN_SCRIPT_BUDGET;
+        let script_deadline = now + self.turn_budget;
         let mut ran = false;
         let mut failed = false;
         for (assignment, engine) in &mut self.engines {

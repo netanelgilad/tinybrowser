@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -153,6 +154,7 @@ impl Session {
             .build()
             .map_err(|error| Failure::Error(format!("harness runtime: {error}")))?;
         let local = tokio::task::LocalSet::new();
+        let turn_budget = self.budgets.long.max(self.budgets.normal);
         let browser = {
             let _entered = local.enter();
             runtime.block_on(local.run_until(async {
@@ -164,7 +166,7 @@ impl Session {
                         ..net::AgentOptions::default()
                     },
                     transport: factory,
-                    carrier: Arc::new(EmbeddedCarrier::new()),
+                    carrier: Arc::new(EmbeddedCarrier::new().with_turn_budget(turn_budget)),
                 })
                 .map_err(|error| Failure::Error(format!("browser: {error}")))
             }))?
@@ -256,6 +258,17 @@ impl Run {
         }
     }
 
+    async fn within<T>(
+        &self,
+        call: impl Future<Output = Result<T, TabError>>,
+    ) -> Result<T, Failure> {
+        let deadline = tokio::time::Instant::from_std(self.deadline);
+        match tokio::time::timeout_at(deadline, call).await {
+            Ok(result) => result.map_err(Failure::Tab),
+            Err(_) => Err(Failure::Timeout),
+        }
+    }
+
     fn with_target(&self, target: Url) -> Self {
         Self {
             target,
@@ -315,7 +328,7 @@ async fn advance(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Fai
 }
 
 async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
-    let schedule = tab.schedule_state().await.map_err(Failure::Tab)?;
+    let schedule = run.within(tab.schedule_state()).await?;
     if schedule.pending_dials || schedule.active_workers {
         run.room()?;
         tokio::time::sleep(IDLE_POLL).await;
@@ -326,9 +339,7 @@ async fn idle(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
 
 async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
     let mut events = tab.subscribe().map_err(Failure::Tab)?;
-    tab.goto(run.target.as_str())
-        .await
-        .map_err(Failure::Tab)?;
+    run.within(tab.goto(run.target.as_str())).await?;
     loop {
         while let Ok(event) = events.try_recv() {
             match event {
@@ -347,7 +358,7 @@ async fn open(tab: &TabHandle, run: &Run) -> Result<(), Failure> {
 async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     open(tab, run).await?;
     loop {
-        let result = tab.evaluate(POLL).await.map_err(Failure::Tab)?;
+        let result = run.within(tab.evaluate(POLL)).await?;
         if !result.is_empty() {
             return parse_result(&result);
         }
@@ -359,7 +370,7 @@ async fn run_testharness(tab: &TabHandle, run: &Run) -> Result<Completed, Failur
 async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure> {
     open(tab, run).await?;
     loop {
-        let schedule = tab.schedule_state().await.map_err(Failure::Tab)?;
+        let schedule = run.within(tab.schedule_state()).await?;
         if schedule.pending_dials || schedule.active_workers {
             run.room()?;
             tokio::time::sleep(IDLE_POLL).await;
@@ -382,18 +393,17 @@ async fn run_crashtest(tab: &TabHandle, run: &Run) -> Result<Completed, Failure>
 }
 
 async fn run_reftest(tab: &TabHandle, run: &Run, case: &TestCase) -> Result<Completed, Failure> {
-    tab.set_viewport(renderer::DEFAULT_VIEWPORT)
-        .await
-        .map_err(Failure::Tab)?;
+    run.within(tab.set_viewport(renderer::DEFAULT_VIEWPORT))
+        .await?;
     open(tab, run).await?;
     settle(tab, run, true).await?;
-    let test = render_image(tab).await?;
+    let test = render_image(tab, run).await?;
     let mut differing = Vec::new();
     for reference in &case.refs {
         let reference_run = run.with_target(target_url(&reference.relative));
         open(tab, &reference_run).await?;
         settle(tab, &reference_run, false).await?;
-        let image = render_image(tab).await?;
+        let image = render_image(tab, &reference_run).await?;
         let diff = compare_reftest(&test, &image, case.fuzzy.as_ref(), reference.relation);
         if !diff.matches {
             differing.push(format!(
@@ -423,8 +433,8 @@ async fn run_reftest(tab: &TabHandle, run: &Run, case: &TestCase) -> Result<Comp
     }
 }
 
-async fn render_image(tab: &TabHandle) -> Result<renderer::RgbaImage, Failure> {
-    let frame = tab.render().await.map_err(Failure::Tab)?;
+async fn render_image(tab: &TabHandle, run: &Run) -> Result<renderer::RgbaImage, Failure> {
+    let frame = run.within(tab.render()).await?;
     Ok(renderer::RgbaImage {
         width: frame.width,
         height: frame.height,
@@ -432,9 +442,9 @@ async fn render_image(tab: &TabHandle) -> Result<renderer::RgbaImage, Failure> {
     })
 }
 
-async fn has_pending_frame_callbacks(tab: &TabHandle) -> bool {
+async fn has_pending_frame_callbacks(tab: &TabHandle, run: &Run) -> bool {
     matches!(
-        tab.execute_browser_script("String(host.__tbPendingFrameCallbacks())")
+        run.within(tab.execute_browser_script("String(host.__tbPendingFrameCallbacks())"))
             .await,
         Ok(RemoteValue::String(count)) if count != "0"
     )
@@ -446,25 +456,26 @@ async fn settle(tab: &TabHandle, run: &Run, fire_test_rendered: bool) -> Result<
     // https://html.spec.whatwg.org/multipage/imagebitmap-and-animations.html#run-the-animation-frame-callbacks
     let mut frames_left = SCREENSHOT_FRAMES;
     loop {
-        let schedule = tab.schedule_state().await.map_err(Failure::Tab)?;
+        let schedule = run.within(tab.schedule_state()).await?;
         if schedule.pending_dials || schedule.active_workers {
             run.room()?;
             tokio::time::sleep(IDLE_POLL).await;
             continue;
         }
         if fire_test_rendered && !rendered {
-            let _ = tab
-                .evaluate("document.dispatchEvent(new Event('TestRendered'))")
+            let _ = run
+                .within(tab.evaluate("document.dispatchEvent(new Event('TestRendered'))"))
                 .await;
             rendered = true;
             continue;
         }
-        let waiting = tab
-            .evaluate("String(document.documentElement.classList.contains('reftest-wait'))")
-            .await
-            .map_err(Failure::Tab)?;
+        let waiting = run
+            .within(tab.evaluate(
+                "String(document.documentElement.classList.contains('reftest-wait'))",
+            ))
+            .await?;
         if waiting != "true" {
-            if frames_left > 0 && has_pending_frame_callbacks(tab).await {
+            if frames_left > 0 && has_pending_frame_callbacks(tab, run).await {
                 frames_left -= 1;
                 if schedule.next_task_nanos.is_some() {
                     advance(run, schedule).await?;

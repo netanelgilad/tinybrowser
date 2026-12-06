@@ -314,6 +314,7 @@ async fn run(
             break;
         }
         if pumped.ran {
+            tokio::task::yield_now().await;
             match poll_inbox(&mut inbox).await {
                 Polled::Empty => {}
                 Polled::Received(received) => {
