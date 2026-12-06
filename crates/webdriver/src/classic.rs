@@ -4,9 +4,9 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use browser::{
-    CookieRecord, CookieSameSite, FrameId, PromptBehavior, PromptEvent, PromptKind, RemoteValue,
-    ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError, TabEvent,
-    TabHandle, TabId,
+    CookieRecord, CookieSameSite, FrameId, GotoOutcome, PromptBehavior, PromptEvent, PromptKind,
+    RemoteValue, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, ScriptFailure, TabError,
+    TabEvent, TabHandle, TabId,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -456,7 +456,8 @@ async fn navigate(sessions: &Mutex<Sessions>, session: &str, body: &str) -> (u16
     let mut prompt_rx = snapshot.browser.prompt_broker().subscribe();
     let tab_id = snapshot.tab.id();
     match snapshot.tab.goto(url).await {
-        Ok(()) => {
+        Ok(GotoOutcome::Fragment) => ok(Value::Null),
+        Ok(GotoOutcome::CrossDocument) => {
             tokio::select! {
                 res = wait_for_navigation_strategy(
                     &snapshot.tab,

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use browser::{
-    FrameId, FrameInfo, RemoteValue, ScreenshotClip, ScreenshotFormat, ScreenshotRequest, TabError,
-    TabEvent, TabHandle, TabId, UserContextId,
+    FrameId, FrameInfo, GotoOutcome, RemoteValue, ScreenshotClip, ScreenshotFormat,
+    ScreenshotRequest, TabError, TabEvent, TabHandle, TabId, UserContextId,
 };
 use serde_json::{Map, Value, json};
 
@@ -281,11 +281,11 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
     let nav_id = state.navigations.lock().await.request(tab.id(), frame);
     let events = tab.subscribe().ok();
 
-    if frame == FrameId::MAIN {
+    let fragment = if frame == FrameId::MAIN {
         tab.goto(resolved.as_str()).await.map_err(|err| match err {
             TabError::InvalidUrl { spec } => BidiError::unknown_error(spec),
             other => BidiError::unknown_error(other.to_string()),
-        })?;
+        })? == GotoOutcome::Fragment
     } else {
         let script = format!("window.location.href = {}", json!(resolved.as_str()));
         tab.execute_script(browser::ExecuteScriptOptions {
@@ -295,10 +295,13 @@ pub(crate) async fn navigate(state: &Arc<BidiState>, params: &Value) -> BidiResu
         })
         .await
         .map_err(|err| BidiError::unknown_error(err.to_string()))?;
-    }
+        false
+    };
 
-    wait_readiness(&tab, frame, wait, events).await?;
-    let final_url = if wait == "none" {
+    if !fragment {
+        wait_readiness(&tab, frame, wait, events).await?;
+    }
+    let final_url = if fragment || wait == "none" {
         resolved.to_string()
     } else {
         tab.document_url_in(frame)
