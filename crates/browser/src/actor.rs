@@ -2118,7 +2118,13 @@ impl Tab {
         let Some(state) = self.renderer_document_state().await else {
             return;
         };
-        if state.ready_state != renderer::ReadyState::Complete || state.url != expected.as_str() {
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, and the load handler that starts one runs after the renderer reported the document complete, so the reported URL may already carry a fragment the browser has not recorded.
+        let matches = if self.nav.is_some() {
+            state.url == expected.as_str()
+        } else {
+            same_document(&expected, &state.url)
+        };
+        if state.ready_state != renderer::ReadyState::Complete || !matches {
             return;
         }
         self.document_loaded = true;
@@ -3239,6 +3245,17 @@ fn reply_text(reply: Reply) -> Result<String, TabError> {
     }
 }
 
+// https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-fragment — a fragment navigation does not create a new document, so a URL that differs only by its fragment names the document the browser already has.
+fn same_document(expected: &Url, reported: &str) -> bool {
+    let Ok(mut reported) = Url::parse(reported) else {
+        return false;
+    };
+    let mut expected = expected.clone();
+    expected.set_fragment(None);
+    reported.set_fragment(None);
+    expected == reported
+}
+
 fn reply_generation(reply: Reply) -> Result<u64, TabError> {
     match reply {
         Reply::Generation(result) => result,
@@ -3305,7 +3322,39 @@ fn millis(duration: Duration) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{TabId, TabTask};
+    use url::Url;
+
+    use super::{TabId, TabTask, same_document};
+
+    #[test]
+    fn a_fragment_navigation_still_names_the_loaded_document() {
+        let expected = Url::parse("http://web-platform.test/a.html?x=1").expect("base url");
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1#f"
+        ));
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1"
+        ));
+        assert!(same_document(
+            &expected,
+            "http://web-platform.test/a.html?x=1#other"
+        ));
+        assert!(!same_document(
+            &expected,
+            "http://web-platform.test/a.html#f"
+        ));
+        assert!(!same_document(
+            &expected,
+            "http://web-platform.test/b.html#f"
+        ));
+        assert!(!same_document(
+            &expected,
+            "https://web-platform.test/a.html?x=1#f"
+        ));
+        assert!(!same_document(&expected, "not a url"));
+    }
 
     #[tokio::test]
     async fn is_closed_tracks_the_tab_lifetime() {
