@@ -5,11 +5,11 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DATAGEN="${ICU4X_DATAGEN:-icu4x-datagen}"
 BINARY="$ROOT/target/release/tinybrowser"
 OUTPUT="$ROOT/crates/renderer/src/js/intl_data.postcard"
-EXPECTED_VERSION="icu4x-datagen 2.3.0"
+EXPECTED_VERSION="icu4x-datagen 2.4.0"
 
 if ! command -v "$DATAGEN" >/dev/null 2>&1; then
-  echo "install icu4x-datagen 2.3.0 with:" >&2
-  echo "cargo install icu4x-datagen --version 2.3.0 --features unstable" >&2
+  echo "install icu4x-datagen 2.4.0 with:" >&2
+  echo "cargo install icu4x-datagen --version 2.4.0 --features unstable" >&2
   exit 1
 fi
 
@@ -32,5 +32,7 @@ fi
   --locales en-US es-ES de-DE ja-JP fr-FR zh-CN ko-KR \
   --format blob \
   --deduplication maximal \
+  --attribute-filter 'collator=/^(pinyin)?$/' \
+  --segmenter-models none \
   --out "$OUTPUT" \
   --overwrite

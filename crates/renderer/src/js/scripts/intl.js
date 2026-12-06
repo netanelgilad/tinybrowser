@@ -1,27 +1,50 @@
 (function() {
   const nativeCanonicalLocale = host.__tbIntlCanonicalLocale;
   const nativeResolveLocale = host.__tbIntlResolveLocale;
+  const nativeDefaultLocale = host.__tbIntlDefaultLocale;
   const nativeCurrencyDigits = host.__tbIntlCurrencyDigits;
   const nativeFormatNumber = host.__tbIntlFormatNumber;
   const nativeFormatDateTime = host.__tbIntlFormatDateTime;
+  const nativeCompare = host.__tbIntlCompare;
+  const nativePluralSelect = host.__tbIntlPluralSelect;
+  const nativePluralSelectRange = host.__tbIntlPluralSelectRange;
+  const nativePluralCategories = host.__tbIntlPluralCategories;
+  const nativeFormatRelativeTime = host.__tbIntlFormatRelativeTime;
+  const nativeFormatList = host.__tbIntlFormatList;
+  const nativeSegment = host.__tbIntlSegment;
   const nativeDefaultTimeZone = host.__tbIntlDefaultTimeZone;
   const nativeCanonicalTimeZone = host.__tbIntlCanonicalTimeZone;
   const nativeZoneOffsetSeconds = host.__tbIntlZoneOffsetSeconds;
   delete host.__tbIntlCanonicalLocale;
   delete host.__tbIntlResolveLocale;
+  delete host.__tbIntlDefaultLocale;
   delete host.__tbIntlCurrencyDigits;
   delete host.__tbIntlFormatNumber;
   delete host.__tbIntlFormatDateTime;
+  delete host.__tbIntlCompare;
+  delete host.__tbIntlPluralSelect;
+  delete host.__tbIntlPluralSelectRange;
+  delete host.__tbIntlPluralCategories;
+  delete host.__tbIntlFormatRelativeTime;
+  delete host.__tbIntlFormatList;
+  delete host.__tbIntlSegment;
   delete host.__tbIntlDefaultTimeZone;
   delete host.__tbIntlCanonicalTimeZone;
   delete host.__tbIntlZoneOffsetSeconds;
 
-  const defaultLocale = host.__tbIdentity().languages[0];
+  const identityLanguages = host.__tbIdentity().languages;
+  const defaultLocale = nativeDefaultLocale(
+    identityLanguages.length > 0 ? identityLanguages[0] : ''
+  );
 
   const call = Function.prototype.call.bind(Function.prototype.call);
   const objectConstructor = Object;
   const objectCreate = Object.create;
   const stringConstructor = String;
+  function toStringValue(value) {
+    if (typeof value === 'symbol') throw new TypeError('cannot convert a Symbol to a string');
+    return stringConstructor(value);
+  }
   const stringToUpperCase = Function.prototype.call.bind(String.prototype.toUpperCase);
   const stringToLowerCase = Function.prototype.call.bind(String.prototype.toLowerCase);
   const stringTrim = Function.prototype.call.bind(String.prototype.trim);
@@ -39,6 +62,7 @@
   const stringIndexOf = Function.prototype.call.bind(String.prototype.indexOf);
   const stringCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
   const stringRepeat = Function.prototype.call.bind(String.prototype.repeat);
+  const symbolIterator = Symbol.iterator;
   const bigintConstructor = BigInt;
   const mathFloor = Math.floor;
   const mathMax = Math.max;
@@ -55,6 +79,10 @@
 
   const numberSlots = host.slots();
   const dateTimeSlots = host.slots();
+  const collatorSlots = host.slots();
+  const pluralSlots = host.slots();
+  const relativeTimeSlots = host.slots();
+  const listSlots = host.slots();
   const segmenterSlots = host.slots();
   const segmentsSlots = host.slots();
   const segmentIterSlots = host.slots();
@@ -62,6 +90,14 @@
   const numberSlotsSet = numberSlots.set.bind(numberSlots);
   const dateTimeSlotsGet = dateTimeSlots.get.bind(dateTimeSlots);
   const dateTimeSlotsSet = dateTimeSlots.set.bind(dateTimeSlots);
+  const collatorSlotsGet = collatorSlots.get.bind(collatorSlots);
+  const collatorSlotsSet = collatorSlots.set.bind(collatorSlots);
+  const pluralSlotsGet = pluralSlots.get.bind(pluralSlots);
+  const pluralSlotsSet = pluralSlots.set.bind(pluralSlots);
+  const relativeTimeSlotsGet = relativeTimeSlots.get.bind(relativeTimeSlots);
+  const relativeTimeSlotsSet = relativeTimeSlots.set.bind(relativeTimeSlots);
+  const listSlotsGet = listSlots.get.bind(listSlots);
+  const listSlotsSet = listSlots.set.bind(listSlots);
   const segmenterSlotsGet = segmenterSlots.get.bind(segmenterSlots);
   const segmenterSlotsSet = segmenterSlots.set.bind(segmenterSlots);
   const segmentsSlotsGet = segmentsSlots.get.bind(segmentsSlots);
@@ -88,7 +124,7 @@
           typeof value !== 'function')) {
         throw new TypeError('locale list elements must be strings or objects');
       }
-      arrayPush(result, stringConstructor(value));
+      arrayPush(result, toStringValue(value));
     }
     return result;
   }
@@ -99,19 +135,22 @@
     for (let index = 0; index < requested.length; index += 1) {
       const tag = requested[index];
       const canonical = nativeCanonicalLocale(stringConstructor(tag));
-      if (canonical === '!') throw new RangeError('invalid language tag: ' + tag);
+      if (canonical === undefined) throw new RangeError('invalid language tag: ' + tag);
       if (arrayIndexOf(result, canonical) < 0) arrayPush(result, canonical);
     }
     return result;
   }
 
-  function resolveLocale(locales) {
-    const requested = canonicalLocaleList(locales);
+  function resolveRequestedLocales(requested) {
     for (let index = 0; index < requested.length; index += 1) {
       const resolved = nativeResolveLocale(requested[index]);
       if (resolved) return resolved;
     }
     return defaultLocale;
+  }
+
+  function resolveLocale(locales) {
+    return resolveRequestedLocales(canonicalLocaleList(locales));
   }
 
   // https://402.ecma-international.org/#sec-supportedlocales
@@ -121,9 +160,10 @@
     const result = [];
     const requested = canonicalLocaleList(locales);
     for (let index = 0; index < requested.length; index += 1) {
-      const canonical = requested[index];
-      if (nativeResolveLocale(canonical) && arrayIndexOf(result, canonical) < 0) {
-        arrayPush(result, canonical);
+      const tag = requested[index];
+      const resolved = nativeResolveLocale(tag);
+      if (resolved !== undefined && resolved !== null && arrayIndexOf(result, tag) < 0) {
+        arrayPush(result, tag);
       }
     }
     return result;
@@ -135,10 +175,19 @@
     return objectConstructor(options);
   }
 
+  // https://tc39.es/ecma402/#sec-getoptionsobject
+  function newOptionsObject(options) {
+    if (options === undefined) return objectCreate(null);
+    if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+      throw new TypeError('options must be an object');
+    }
+    return options;
+  }
+
   function stringOption(options, name, values, fallback) {
     const value = options[name];
     if (value === undefined) return fallback;
-    const text = stringConstructor(value);
+    const text = toStringValue(value);
     if (arrayIndexOf(values, text) < 0) throw new RangeError('invalid ' + name);
     return text;
   }
@@ -259,7 +308,7 @@
     const numberingSystemOption = options.numberingSystem;
     let numberingSystem = 'latn';
     if (numberingSystemOption !== undefined) {
-      numberingSystem = stringToLowerCase(stringConstructor(numberingSystemOption));
+      numberingSystem = stringToLowerCase(toStringValue(numberingSystemOption));
       if (!regexpTest(/^[a-z0-9]{3,8}(?:-[a-z0-9]{3,8})*$/, numberingSystem)) {
         throw new RangeError('invalid numberingSystem');
       }
@@ -274,7 +323,7 @@
     const currencyOption = options.currency;
     let currency;
     if (currencyOption !== undefined) {
-      const currencyText = stringConstructor(currencyOption);
+      const currencyText = toStringValue(currencyOption);
       if (!regexpTest(/^[A-Za-z]{3}$/, currencyText)) throw new RangeError('invalid currency');
       currency = stringToUpperCase(currencyText);
     }
@@ -288,7 +337,7 @@
       options, 'currencySign', ['standard', 'accounting'], 'standard'
     );
     const unitOption = options.unit;
-    const unit = unitOption === undefined ? undefined : stringConstructor(unitOption);
+    const unit = unitOption === undefined ? undefined : toStringValue(unitOption);
     if (style === 'unit' && unit === undefined) throw new TypeError('unit is required');
     stringOption(options, 'unitDisplay', ['short', 'narrow', 'long'], 'short');
     if (style === 'unit') throw new RangeError('unit formatting is not currently supported');
@@ -488,6 +537,95 @@
   });
   Object.defineProperty(NumberFormat, 'prototype', { writable: false });
 
+  // https://tc39.es/ecma402/#sec-intl.collator
+  // https://tc39.es/ecma402/#sec-initializecollator
+  function Collator(locales, options) {
+    if (!new.target) return new Collator(locales, options);
+    const requested = canonicalLocaleList(locales);
+    options = optionsObject(options);
+    const usage = stringOption(options, 'usage', ['sort', 'search'], 'sort');
+    stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+    const collationOption = options.collation;
+    if (collationOption !== undefined) {
+      const requestedCollation = stringToLowerCase(toStringValue(collationOption));
+      if (!regexpTest(/^[a-z0-9]{3,8}(?:-[a-z0-9]{3,8})*$/, requestedCollation)) {
+        throw new RangeError('invalid collation');
+      }
+    }
+    const numericOption = options.numeric;
+    const numeric = numericOption === undefined ? false : booleanConstructor(numericOption);
+    const caseFirst = stringOption(options, 'caseFirst', ['upper', 'lower', 'false'], 'false');
+    const locale = resolveRequestedLocales(requested);
+    const sensitivity = stringOption(
+      options, 'sensitivity', ['base', 'accent', 'case', 'variant'], 'variant'
+    );
+    const ignorePunctuationOption = options.ignorePunctuation;
+    const ignorePunctuation = ignorePunctuationOption === undefined
+      ? false
+      : booleanConstructor(ignorePunctuationOption);
+    collatorSlotsSet(this, {
+      locale, usage, collation: 'default', sensitivity, ignorePunctuation, numeric, caseFirst,
+      boundCompare: null,
+    });
+  }
+  Object.defineProperty(Collator, 'length', { value: 0 });
+
+  Object.defineProperty(Collator.prototype, 'compare', {
+    configurable: true,
+    get: function() {
+      const slots = collatorSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible Collator receiver');
+      if (!slots.boundCompare) {
+        slots.boundCompare = (x, y) => {
+          const left = toStringValue(x);
+          const right = toStringValue(y);
+          return nativeCompare([
+            slots.locale, slots.usage, slots.sensitivity, slots.ignorePunctuation,
+            slots.numeric, slots.caseFirst, left, right
+          ]);
+        };
+        Object.defineProperty(slots.boundCompare, 'length', { value: 2 });
+        Object.defineProperty(slots.boundCompare, 'name', { value: '' });
+      }
+      return slots.boundCompare;
+    },
+  });
+  Object.defineProperty(
+    Object.getOwnPropertyDescriptor(Collator.prototype, 'compare').get,
+    'name',
+    { value: 'get compare' }
+  );
+
+  Object.defineProperty(Collator.prototype, 'resolvedOptions', {
+    value: function resolvedOptions() {
+      const slots = collatorSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible Collator receiver');
+      return {
+        locale: slots.locale,
+        usage: slots.usage,
+        sensitivity: slots.sensitivity,
+        ignorePunctuation: slots.ignorePunctuation,
+        collation: slots.collation,
+        numeric: slots.numeric,
+        caseFirst: slots.caseFirst,
+      };
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(Collator, 'supportedLocalesOf', {
+    value: function supportedLocalesOf(locales) {
+      return supportedLocales(locales, arguments[1]);
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(Collator.prototype, Symbol.toStringTag, {
+    value: 'Intl.Collator',
+    configurable: true,
+  });
+  Object.defineProperty(Collator, 'prototype', { writable: false });
+
   const styleCode = { short: 1, medium: 2, long: 3, full: 4 };
   const dateComponentNames = ['weekday', 'era', 'year', 'month', 'day'];
   const timeComponentNames = [
@@ -607,12 +745,12 @@
     stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
     const calendarOption = options.calendar;
     if (calendarOption !== undefined &&
-        stringToLowerCase(stringConstructor(calendarOption)) !== 'gregory') {
+        stringToLowerCase(toStringValue(calendarOption)) !== 'gregory') {
       throw new RangeError('only the gregory calendar is currently supported');
     }
     const numberingSystemOption = options.numberingSystem;
     if (numberingSystemOption !== undefined &&
-        stringToLowerCase(stringConstructor(numberingSystemOption)) !== 'latn') {
+        stringToLowerCase(toStringValue(numberingSystemOption)) !== 'latn') {
       throw new RangeError('only the latn numbering system is currently supported');
     }
     const hour12Option = options.hour12;
@@ -628,7 +766,7 @@
     if (timeZoneOption === undefined) {
       timeZone = nativeDefaultTimeZone();
     } else {
-      const requested = stringConstructor(timeZoneOption);
+      const requested = toStringValue(timeZoneOption);
       const canonical = nativeCanonicalTimeZone(requested);
       if (canonical === undefined) {
         throw new RangeError('invalid time zone: ' + requested);
@@ -811,35 +949,416 @@
   });
   Object.defineProperty(DateTimeFormat, 'prototype', { writable: false });
 
-  // https://tc39.es/ecma402/#segmenter-objects
-  const graphemePattern = /\r\n|\p{RI}\p{RI}|\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F\u20E3?|[\u{E0020}-\u{E007E}]+\u{E007F})?(?:\u200D\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F\u20E3?|[\u{E0020}-\u{E007E}]+\u{E007F})?)*|.\p{M}*|[\r\n]/gu;
-  const wordPattern = /[\p{L}\p{N}_]+(?:['’.-][\p{L}\p{N}_]+)*|\s+|./gus;
-  const sentencePattern = /[^.!?]+(?:[.!?]+["')\]}\u201D\u2019]*\s*|$)/gus;
-  const wordLikePattern = /[\p{L}\p{N}]/u;
-
-  function computeSegments(input, granularity) {
-    const out = [];
-    if (input.length === 0) return out;
-    const re = granularity === 'word'
-      ? wordPattern
-      : granularity === 'sentence'
-        ? sentencePattern
-        : graphemePattern;
-    re.lastIndex = 0;
-    let match;
-    while ((match = re.exec(input)) !== null) {
-      const segment = match[0];
-      if (segment.length === 0) {
-        re.lastIndex += 1;
-        continue;
+  // https://tc39.es/ecma402/#sec-intl.pluralrules
+  function pluralDigitOptions(options) {
+    const minimumIntegerDigits = digitOption(options, 'minimumIntegerDigits', 1, 1, 21);
+    const minimumFractionOption = options.minimumFractionDigits;
+    const maximumFractionOption = options.maximumFractionDigits;
+    const minimumSignificantOption = options.minimumSignificantDigits;
+    const maximumSignificantOption = options.maximumSignificantDigits;
+    let minimumFractionDigits = 0;
+    let maximumFractionDigits = 0;
+    let minimumSignificantDigits = 0;
+    let maximumSignificantDigits = 0;
+    if (minimumSignificantOption !== undefined || maximumSignificantOption !== undefined) {
+      minimumSignificantDigits = minimumSignificantOption === undefined
+        ? 1
+        : digitOption(
+          { minimumSignificantDigits: minimumSignificantOption },
+          'minimumSignificantDigits', 1, 1, 21
+        );
+      maximumSignificantDigits = maximumSignificantOption === undefined
+        ? 21
+        : digitOption(
+          { maximumSignificantDigits: maximumSignificantOption },
+          'maximumSignificantDigits', 21, minimumSignificantDigits, 21
+        );
+    } else {
+      const specifiedMinimum = minimumFractionOption === undefined
+        ? undefined
+        : digitOption(
+          { minimumFractionDigits: minimumFractionOption },
+          'minimumFractionDigits', 0, 0, 100
+        );
+      const specifiedMaximum = maximumFractionOption === undefined
+        ? undefined
+        : digitOption(
+          { maximumFractionDigits: maximumFractionOption },
+          'maximumFractionDigits', 3, 0, 100
+        );
+      minimumFractionDigits = specifiedMinimum === undefined
+        ? specifiedMaximum === undefined ? 0 : mathMin(0, specifiedMaximum)
+        : specifiedMinimum;
+      maximumFractionDigits = specifiedMaximum === undefined
+        ? mathMax(3, minimumFractionDigits)
+        : specifiedMaximum;
+      if (minimumFractionDigits > maximumFractionDigits) {
+        throw new RangeError('minimumFractionDigits exceeds maximumFractionDigits');
       }
-      const entry = { segment, index: match.index, input };
-      if (granularity === 'word') {
-        entry.isWordLike = regexpTest(wordLikePattern, segment);
-      }
-      arrayPush(out, entry);
     }
-    return out;
+    return {
+      minimumIntegerDigits, minimumFractionDigits, maximumFractionDigits,
+      minimumSignificantDigits, maximumSignificantDigits,
+    };
+  }
+
+  function PluralRules(locales, options) {
+    if (!new.target) throw new TypeError("Constructor Intl.PluralRules requires 'new'");
+    const locale = resolveLocale(locales);
+    options = optionsObject(options);
+    stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+    const type = stringOption(options, 'type', ['cardinal', 'ordinal'], 'cardinal');
+    const notation = stringOption(
+      options, 'notation', ['standard', 'scientific', 'engineering', 'compact'], 'standard'
+    );
+    if (notation !== 'standard') throw new RangeError('notation is not currently supported');
+    const digits = pluralDigitOptions(options);
+    const roundingIncrement = digitOption(options, 'roundingIncrement', 1, 1, 5000);
+    if (roundingIncrement !== 1) {
+      throw new RangeError('roundingIncrement is not currently supported');
+    }
+    const roundingMode = stringOption(
+      options, 'roundingMode',
+      ['ceil', 'floor', 'expand', 'trunc', 'halfCeil', 'halfFloor', 'halfExpand',
+       'halfTrunc', 'halfEven'],
+      'halfExpand'
+    );
+    const roundingPriority = stringOption(
+      options, 'roundingPriority', ['auto', 'morePrecision', 'lessPrecision'], 'auto'
+    );
+    if (roundingPriority !== 'auto') {
+      throw new RangeError('roundingPriority is not currently supported');
+    }
+    const trailingZeroDisplay = stringOption(
+      options, 'trailingZeroDisplay', ['auto', 'stripIfInteger'], 'auto'
+    );
+    if (trailingZeroDisplay !== 'auto') {
+      throw new RangeError('trailingZeroDisplay is not currently supported');
+    }
+    pluralSlotsSet(this, {
+      locale, type, notation, digits, roundingIncrement, roundingMode,
+      roundingPriority, trailingZeroDisplay,
+    });
+  }
+  Object.defineProperty(PluralRules, 'length', { value: 0 });
+
+  // https://tc39.es/ecma402/#sec-intl.pluralrules.prototype.select — ECMA-402 uses ToIntlMathematicalValue; shipped V8 uses ToNumber, which rejects BigInt, so this follows V8.
+  function pluralArguments(slots, value) {
+    return [
+      slots.locale, slots.type,
+      slots.digits.minimumIntegerDigits,
+      slots.digits.minimumFractionDigits,
+      slots.digits.maximumFractionDigits,
+      slots.digits.minimumSignificantDigits,
+      slots.digits.maximumSignificantDigits,
+      slots.roundingMode,
+      +value, ''
+    ];
+  }
+
+  // https://tc39.es/ecma402/#sec-intl.pluralrules.prototype.select
+  Object.defineProperty(PluralRules.prototype, 'select', {
+    value: function select(value) {
+      const slots = pluralSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible PluralRules receiver');
+      return nativePluralSelect(pluralArguments(slots, value));
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  // https://tc39.es/ecma402/#sec-intl.pluralrules.prototype.selectrange
+  Object.defineProperty(PluralRules.prototype, 'selectRange', {
+    value: function selectRange(start, end) {
+      const slots = pluralSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible PluralRules receiver');
+      if (start === undefined || end === undefined) {
+        throw new TypeError('selectRange requires both endpoints');
+      }
+      const startArguments = pluralArguments(slots, start);
+      const endArguments = pluralArguments(slots, end);
+      return nativePluralSelectRange([
+        slots.locale, slots.type,
+        slots.digits.minimumIntegerDigits,
+        slots.digits.minimumFractionDigits,
+        slots.digits.maximumFractionDigits,
+        slots.digits.minimumSignificantDigits,
+        slots.digits.maximumSignificantDigits,
+        slots.roundingMode,
+        startArguments[8], startArguments[9],
+        endArguments[8], endArguments[9]
+      ]);
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  Object.defineProperty(PluralRules.prototype, 'resolvedOptions', {
+    value: function resolvedOptions() {
+      const slots = pluralSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible PluralRules receiver');
+      const result = {
+        locale: slots.locale,
+        type: slots.type,
+        notation: slots.notation,
+        minimumIntegerDigits: slots.digits.minimumIntegerDigits,
+      };
+      if (slots.digits.maximumSignificantDigits) {
+        result.minimumSignificantDigits = slots.digits.minimumSignificantDigits;
+        result.maximumSignificantDigits = slots.digits.maximumSignificantDigits;
+      } else {
+        result.minimumFractionDigits = slots.digits.minimumFractionDigits;
+        result.maximumFractionDigits = slots.digits.maximumFractionDigits;
+      }
+      result.pluralCategories = nativePluralCategories(slots.locale, slots.type);
+      result.roundingIncrement = slots.roundingIncrement;
+      result.roundingMode = slots.roundingMode;
+      result.roundingPriority = slots.roundingPriority;
+      result.trailingZeroDisplay = slots.trailingZeroDisplay;
+      return result;
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(PluralRules, 'supportedLocalesOf', {
+    value: function supportedLocalesOf(locales) {
+      return supportedLocales(locales, arguments[1]);
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(PluralRules.prototype, Symbol.toStringTag, {
+    value: 'Intl.PluralRules',
+    configurable: true,
+  });
+  Object.defineProperty(PluralRules, 'prototype', { writable: false });
+
+  // https://tc39.es/ecma402/#sec-intl-relativetimeformat
+  const relativeTimeUnits = [
+    'second', 'minute', 'hour', 'day', 'week', 'month', 'quarter', 'year'
+  ];
+
+  function RelativeTimeFormat(locales, options) {
+    if (!new.target) {
+      throw new TypeError("Constructor Intl.RelativeTimeFormat requires 'new'");
+    }
+    const locale = resolveLocale(locales);
+    options = optionsObject(options);
+    stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+    const numberingSystemOption = options.numberingSystem;
+    if (numberingSystemOption !== undefined) {
+      const requestedNumberingSystem =
+        stringToLowerCase(toStringValue(numberingSystemOption));
+      if (!regexpTest(/^[a-z0-9]{3,8}(?:-[a-z0-9]{3,8})*$/, requestedNumberingSystem)) {
+        throw new RangeError('invalid numberingSystem');
+      }
+    }
+    const numberingSystem = 'latn';
+    const style = stringOption(options, 'style', ['long', 'short', 'narrow'], 'long');
+    const numeric = stringOption(options, 'numeric', ['always', 'auto'], 'always');
+    relativeTimeSlotsSet(this, { locale, style, numeric, numberingSystem });
+  }
+  Object.defineProperty(RelativeTimeFormat, 'length', { value: 0 });
+
+  function singularRelativeTimeUnit(unit) {
+    const text = toStringValue(unit);
+    if (text === 'seconds') return 'second';
+    if (text === 'minutes') return 'minute';
+    if (text === 'hours') return 'hour';
+    if (text === 'days') return 'day';
+    if (text === 'weeks') return 'week';
+    if (text === 'months') return 'month';
+    if (text === 'quarters') return 'quarter';
+    if (text === 'years') return 'year';
+    if (arrayIndexOf(relativeTimeUnits, text) < 0) {
+      throw new RangeError('invalid unit: ' + text);
+    }
+    return text;
+  }
+
+  // https://tc39.es/ecma402/#sec-partitionrelativetimepattern
+  function relativeTimeParts(slots, value, unit) {
+    const input = +value;
+    if (input !== input || input === Infinity || input === -Infinity) {
+      throw new RangeError('relative time value must be finite');
+    }
+    const number = slots.numeric === 'auto' && Object.is(input, -0) ? 0 : input;
+    const singular = singularRelativeTimeUnit(unit);
+    const parts = nativeFormatRelativeTime([
+      slots.locale, slots.style, slots.numeric, singular, number
+    ]);
+    const result = [];
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
+      if (part[0] === 'literal') {
+        arrayPush(result, { type: 'literal', value: part[1] });
+      } else {
+        arrayPush(result, { type: part[0], value: part[1], unit: singular });
+      }
+    }
+    return result;
+  }
+
+  Object.defineProperty(RelativeTimeFormat.prototype, 'format', {
+    value: function format(value, unit) {
+      const slots = relativeTimeSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible RelativeTimeFormat receiver');
+      const parts = relativeTimeParts(slots, value, unit);
+      let result = '';
+      for (let index = 0; index < parts.length; index += 1) result += parts[index].value;
+      return result;
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  Object.defineProperty(RelativeTimeFormat.prototype, 'formatToParts', {
+    value: function formatToParts(value, unit) {
+      const slots = relativeTimeSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible RelativeTimeFormat receiver');
+      return relativeTimeParts(slots, value, unit);
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  Object.defineProperty(RelativeTimeFormat.prototype, 'resolvedOptions', {
+    value: function resolvedOptions() {
+      const slots = relativeTimeSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible RelativeTimeFormat receiver');
+      return {
+        locale: slots.locale,
+        style: slots.style,
+        numeric: slots.numeric,
+        numberingSystem: slots.numberingSystem,
+      };
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(RelativeTimeFormat, 'supportedLocalesOf', {
+    value: function supportedLocalesOf(locales) {
+      return supportedLocales(locales, arguments[1]);
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(RelativeTimeFormat.prototype, Symbol.toStringTag, {
+    value: 'Intl.RelativeTimeFormat',
+    configurable: true,
+  });
+  Object.defineProperty(RelativeTimeFormat, 'prototype', { writable: false });
+
+  // https://tc39.es/ecma402/#sec-intl-listformat
+  function ListFormat(locales, options) {
+    if (!new.target) throw new TypeError("Constructor Intl.ListFormat requires 'new'");
+    const locale = resolveLocale(locales);
+    options = newOptionsObject(options);
+    stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
+    const type = stringOption(
+      options, 'type', ['conjunction', 'disjunction', 'unit'], 'conjunction'
+    );
+    const style = stringOption(options, 'style', ['long', 'short', 'narrow'], 'long');
+    listSlotsSet(this, { locale, type, style });
+  }
+  Object.defineProperty(ListFormat, 'length', { value: 0 });
+
+  // https://tc39.es/ecma402/#sec-createstringlistfromiterable
+  function stringListFromIterable(iterable) {
+    if (iterable === undefined) return [];
+    const method = iterable[symbolIterator];
+    if (typeof method !== 'function') throw new TypeError('list must be iterable');
+    const iterator = call(method, iterable);
+    const next = iterator.next;
+    if (typeof next !== 'function') throw new TypeError('iterator.next must be callable');
+    const result = [];
+    for (;;) {
+      const step = call(next, iterator);
+      if (step === null || (typeof step !== 'object' && typeof step !== 'function')) {
+        throw new TypeError('iterator.next must return an object');
+      }
+      if (step.done) return result;
+      const value = step.value;
+      if (typeof value !== 'string') {
+        const error = new TypeError('list elements must be strings');
+        const close = iterator.return;
+        if (typeof close === 'function') {
+          try {
+            call(close, iterator);
+          } catch (ignored) {}
+        }
+        throw error;
+      }
+      arrayPush(result, value);
+    }
+  }
+
+  function listParts(slots, list) {
+    const strings = stringListFromIterable(list);
+    if (strings.length === 0) return [];
+    if (strings.length === 1) return [{ type: 'element', value: strings[0] }];
+    const parts = nativeFormatList([slots.locale, slots.type, slots.style, strings]);
+    const result = [];
+    for (let index = 0; index < parts.length; index += 1) {
+      arrayPush(result, { type: parts[index][0], value: parts[index][1] });
+    }
+    return result;
+  }
+
+  Object.defineProperty(ListFormat.prototype, 'format', {
+    value: function format(list) {
+      const slots = listSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible ListFormat receiver');
+      const parts = listParts(slots, list);
+      let result = '';
+      for (let index = 0; index < parts.length; index += 1) result += parts[index].value;
+      return result;
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  Object.defineProperty(ListFormat.prototype, 'formatToParts', {
+    value: function formatToParts(list) {
+      const slots = listSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible ListFormat receiver');
+      return listParts(slots, list);
+    },
+    writable: true,
+    configurable: true,
+  });
+
+  Object.defineProperty(ListFormat.prototype, 'resolvedOptions', {
+    value: function resolvedOptions() {
+      const slots = listSlotsGet(this);
+      if (!slots) throw new TypeError('incompatible ListFormat receiver');
+      return { locale: slots.locale, type: slots.type, style: slots.style };
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(ListFormat, 'supportedLocalesOf', {
+    value: function supportedLocalesOf(locales) {
+      return supportedLocales(locales, arguments[1]);
+    },
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(ListFormat.prototype, Symbol.toStringTag, {
+    value: 'Intl.ListFormat',
+    configurable: true,
+  });
+  Object.defineProperty(ListFormat, 'prototype', { writable: false });
+
+  // https://tc39.es/ecma402/#segmenter-objects
+  function createSegmentDataObject(state, range) {
+    const result = {
+      segment: stringSlice(state.input, range[0], range[1]),
+      index: range[0],
+      input: state.input,
+    };
+    if (state.granularity === 'word') result.isWordLike = range[2];
+    return result;
   }
 
   const iteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
@@ -851,10 +1370,10 @@
     value: function next() {
       const state = segmentIterSlotsGet(this);
       if (state === undefined) throw new TypeError('incompatible Segmenter String Iterator receiver');
-      if (state.cursor >= state.list.length) {
+      if (state.cursor >= state.ranges.length) {
         return { value: undefined, done: true };
       }
-      const value = state.list[state.cursor];
+      const value = createSegmentDataObject(state, state.ranges[state.cursor]);
       state.cursor += 1;
       return { value, done: false };
     },
@@ -871,12 +1390,14 @@
         const numeric = +index;
         const n = Number.isNaN(numeric) || numeric === 0 ? 0 : numberIsFinite(numeric) ? (numeric < 0 ? Math.ceil(numeric) : mathFloor(numeric)) : numeric;
         if (n < 0 || n >= state.input.length) return undefined;
-        const list = computeSegments(state.input, state.granularity);
-        for (let i = 0; i < list.length; i += 1) {
-          const item = list[i];
-          if (n >= item.index && n < item.index + item.segment.length) {
-            return item;
-          }
+        let low = 0;
+        let high = state.ranges.length - 1;
+        while (low <= high) {
+          const middle = mathFloor((low + high) / 2);
+          const range = state.ranges[middle];
+          if (n < range[0]) high = middle - 1;
+          else if (n >= range[1]) low = middle + 1;
+          else return createSegmentDataObject(state, range);
         }
         return undefined;
       },
@@ -889,7 +1410,9 @@
         if (state === undefined) throw new TypeError('incompatible Segments receiver');
         const iter = objectCreate(SegmentIteratorPrototype);
         segmentIterSlotsSet(iter, {
-          list: computeSegments(state.input, state.granularity),
+          input: state.input,
+          granularity: state.granularity,
+          ranges: state.ranges,
           cursor: 0,
         });
         return iter;
@@ -903,17 +1426,19 @@
   function Segmenter(locales, options) {
     if (!new.target) throw new TypeError("Constructor Intl.Segmenter requires 'new'");
     const locale = resolveLocale(locales);
-    options = optionsObject(options);
+    options = newOptionsObject(options);
     stringOption(options, 'localeMatcher', ['lookup', 'best fit'], 'best fit');
     const granularity = stringOption(
       options, 'granularity', ['grapheme', 'word', 'sentence'], 'grapheme'
     );
     segmenterSlotsSet(this, { locale, granularity });
   }
+  Object.defineProperty(Segmenter, 'length', { value: 0 });
+  Object.defineProperty(Segmenter, 'prototype', { writable: false });
 
   Object.defineProperty(Segmenter, 'supportedLocalesOf', {
-    value: function supportedLocalesOf(locales, options) {
-      return supportedLocales(locales, options);
+    value: function supportedLocalesOf(locales) {
+      return supportedLocales(locales, arguments[1]);
     },
     writable: true,
     configurable: true,
@@ -924,9 +1449,15 @@
       value: function segment(string) {
         const state = segmenterSlotsGet(this);
         if (state === undefined) throw new TypeError('incompatible Intl.Segmenter receiver');
-        const input = stringConstructor(string);
+        const input = toStringValue(string);
         const segments = objectCreate(SegmentsPrototype);
-        segmentsSlotsSet(segments, { input, granularity: state.granularity });
+        segmentsSlotsSet(segments, {
+          input,
+          granularity: state.granularity,
+          ranges: input.length === 0
+            ? []
+            : nativeSegment([state.granularity, input, state.locale]),
+        });
         return segments;
       },
       writable: true,
@@ -946,8 +1477,12 @@
 
   const IntlObject = {};
   Object.defineProperties(IntlObject, {
+    Collator: { value: Collator, writable: true, configurable: true },
     NumberFormat: { value: NumberFormat, writable: true, configurable: true },
     DateTimeFormat: { value: DateTimeFormat, writable: true, configurable: true },
+    PluralRules: { value: PluralRules, writable: true, configurable: true },
+    RelativeTimeFormat: { value: RelativeTimeFormat, writable: true, configurable: true },
+    ListFormat: { value: ListFormat, writable: true, configurable: true },
     Segmenter: { value: Segmenter, writable: true, configurable: true },
     getCanonicalLocales: {
       // https://402.ecma-international.org/#sec-intl.getcanonicallocales
@@ -1013,6 +1548,20 @@
       value: dateLocaleMethod('toLocaleTimeString', 'time', 'time'),
       writable: true, configurable: true,
     },
+  });
+
+  // https://tc39.es/ecma402/#sup-string.prototype.localecompare
+  const localeCompare = function localeCompare(that, locales, options) {
+    if (this === undefined || this === null) {
+      throw new TypeError('String.prototype.localeCompare requires an object');
+    }
+    const string = toStringValue(this);
+    const thatValue = toStringValue(that);
+    return new Collator(locales, options).compare(string, thatValue);
+  };
+  Object.defineProperty(localeCompare, 'length', { value: 1 });
+  Object.defineProperty(String.prototype, 'localeCompare', {
+    value: localeCompare, writable: true, configurable: true,
   });
 
 })();
