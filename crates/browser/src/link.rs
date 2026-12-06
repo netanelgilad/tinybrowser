@@ -1026,13 +1026,22 @@ async fn open_browser_window(
 
 fn sync_window_open(
     context: &ServiceContext,
-    assignment: &Assignment,
+    assignment: &Arc<Assignment>,
     url: Option<Url>,
     target: renderer::TargetName,
     opener: renderer::OpenerPolicy,
     source: renderer::NavigationSource,
 ) -> Option<ServiceReply> {
-    let plan = plan_window_open(context, assignment, url, target, opener, source, None).ok()?;
+    let plan = plan_window_open(
+        context,
+        assignment,
+        url,
+        target,
+        opener,
+        source,
+        Some(Arc::clone(assignment)),
+    )
+    .ok()?;
     match plan {
         WindowOpenPlan::Refused => Some(ServiceReply::Window(None)),
         WindowOpenPlan::Open(options) => {
@@ -1044,8 +1053,11 @@ fn sync_window_open(
             }
             #[cfg(not(target_family = "wasm"))]
             {
-                let _ = options;
-                Some(ServiceReply::OpenedWindow(None))
+                // https://html.spec.whatwg.org/multipage/nav-history-apis.html#window-open-steps — an embedded renderer runs on its own thread, so it can wait for the browser to create the popup's tab instead of dropping the window.
+                let window = pollster::block_on(without_task_budget(open_browser_window(
+                    context, assignment, options,
+                )));
+                Some(ServiceReply::OpenedWindow(window))
             }
         }
     }
@@ -1801,7 +1813,7 @@ impl ServiceContext {
 
     fn sync_window_call(
         &self,
-        assignment: &Assignment,
+        assignment: &Arc<Assignment>,
         call: BrowsingContextCall,
     ) -> Option<ServiceReply> {
         match call {

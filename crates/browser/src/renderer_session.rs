@@ -524,6 +524,8 @@ impl Session {
         input: Option<ToRenderer>,
         out: &mut impl FnMut(FromRenderer) -> bool,
     ) -> bool {
+        // https://html.spec.whatwg.org/multipage/document-sequences.html#creating-a-new-browsing-context — a local popup's engine is queued from the opener's script, and the browser may address its first response before the next page turn.
+        self.drain_pending_windows();
         match input {
             Some(Frame::Notify(HostNotice::Hello { identity })) => {
                 self.identity = *identity;

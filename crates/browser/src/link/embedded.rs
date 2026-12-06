@@ -22,6 +22,7 @@ use crate::wire::{
 const EMBEDDED_RENDERER_LIMIT: usize = 8;
 
 // https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
+#[cfg(not(target_family = "wasm"))]
 const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct EmbeddedCarrier {

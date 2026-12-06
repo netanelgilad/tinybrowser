@@ -309,9 +309,11 @@ async fn advance(run: &Run, schedule: renderer::ScheduleState) -> Result<(), Fai
         tokio::task::yield_now().await;
         return Ok(());
     }
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock — the clock is shared with host work the page started (tab and frame loads), so a jump is bounded; the caller re-reads the schedule after each step and only then skips further.
+    let delay = delay.min(MAX_SLEEP);
     match &run.clock {
         Some(clock) => clock.advance(delay),
-        None => tokio::time::sleep(delay.min(MAX_SLEEP)).await,
+        None => tokio::time::sleep(delay).await,
     }
     Ok(())
 }
