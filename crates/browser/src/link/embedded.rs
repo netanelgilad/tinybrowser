@@ -10,7 +10,7 @@ use renderer::{DialCancellation, DialCompletion, DialFailure, DialRequest, Stop}
 use tokio::sync::{Notify, watch};
 
 use crate::carrier::{FRAME_CAPACITY, RendererCarrier, RendererLink};
-use crate::exchange::{self, Frame, RequestId};
+use crate::exchange::{self, Frame, Queue, RequestId};
 use crate::prompt::PromptHandler;
 use crate::renderer_session::{HostClient, Session, SyncServiceHost};
 use crate::wire::{
@@ -20,6 +20,9 @@ use crate::wire::{
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#integration-with-the-javascript-agent-cluster-construct — embedded sessions share one agent cluster and event loop, so the cap is fixed rather than memory-derived.
 const EMBEDDED_RENDERER_LIMIT: usize = 8;
+
+// https://html.spec.whatwg.org/multipage/browsers.html#top-level-browsing-context — a page runs the same Rust DOM and layout code on an embedded renderer thread as in the renderer process, whose main thread gets the platform default stack, so this thread reserves the same amount: deep document walks and serializations recurse past a smaller one.
+const EMBEDDED_RENDERER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct EmbeddedCarrier {
     prompt_handler: Option<Arc<PromptHandler>>,
@@ -100,6 +103,7 @@ impl RendererCarrier for EmbeddedCarrier {
                 let (exited, exit) = tokio::sync::oneshot::channel();
                 std::thread::Builder::new()
                     .name("tinybrowser-renderer".to_owned())
+                    .stack_size(EMBEDDED_RENDERER_STACK_BYTES)
                     .spawn(move || {
                         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
@@ -295,31 +299,45 @@ impl Drive {
                 stop.request();
                 break;
             }
-            let pumped = session.pump(Instant::now(), &mut out);
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — host commands and service replies are queued tasks; drain every ready one before running a page turn, so a page with continuous work cannot delay a command by a turn.
+            let mut alive = true;
+            while alive {
+                match poll_frame(&mut inbox, &mut kill).await {
+                    Polled::Frame(Some(frame)) => {
+                        alive = route(frame, &mut session, &client, &mut out);
+                    }
+                    Polled::Frame(None) | Polled::Killed => alive = false,
+                    Polled::Empty => break,
+                }
+            }
+            if !alive {
+                stop.request();
+                break;
+            }
+            let pumped = session.pump(
+                Instant::now(),
+                &mut out,
+                from_renderer.room(Queue::Data) > 1,
+            );
             if pumped.failed {
                 stop.request();
                 break;
             }
-            let alive = if pumped.ran {
+            if pumped.ran {
                 // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a busy page must yield between slices so timers, host commands and the clock driver run.
                 tokio::task::yield_now().await;
-                match poll_frame(&mut inbox, &mut kill).await {
-                    Polled::Frame(Some(frame)) => route(frame, &mut session, &client, &mut out),
-                    Polled::Frame(None) | Polled::Killed => false,
-                    Polled::Empty => true,
-                }
-            } else {
-                let deadline = pumped.next_deadline;
-                tokio::select! {
-                    biased;
-                    () = wait_signal(&mut kill) => false,
-                    received = inbox.recv() => match received {
-                        Some(frame) => route(frame, &mut session, &client, &mut out),
-                        None => false,
-                    },
-                    () = wake.notified() => true,
-                    () = wait_for_deadline(deadline, manual) => true,
-                }
+                continue;
+            }
+            let deadline = pumped.next_deadline;
+            let alive = tokio::select! {
+                biased;
+                () = wait_signal(&mut kill) => false,
+                received = inbox.recv() => match received {
+                    Some(frame) => route(frame, &mut session, &client, &mut out),
+                    None => false,
+                },
+                () = wake.notified() => true,
+                () = wait_for_deadline(deadline, manual) => true,
             };
             if !alive {
                 stop.request();

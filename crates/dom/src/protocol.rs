@@ -241,6 +241,26 @@ impl RendererEvent {
             Self::Timer(..) | Self::Fetch { .. } | Self::FetchFailed | Self::ScriptFailed => None,
         }
     }
+
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-consoleAPICalled
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-exceptionThrown
+    // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-documentOpened
+    // https://chromedevtools.github.io/devtools-protocol/tot/Runtime/#event-bindingCalled — these events only report to inspectors; dropping one never desyncs tab state, so a page that floods them must not be killed for outpacing its host.
+    #[must_use]
+    pub const fn is_diagnostic(&self) -> bool {
+        matches!(
+            self,
+            Self::Browser(
+                BrowserEvent::Console { .. }
+                    | BrowserEvent::ExceptionThrown { .. }
+                    | BrowserEvent::DocumentOpened
+                    | BrowserEvent::Binding { .. }
+            ) | Self::Timer(..)
+                | Self::Fetch { .. }
+                | Self::FetchFailed
+                | Self::ScriptFailed
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

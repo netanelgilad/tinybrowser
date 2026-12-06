@@ -308,7 +308,7 @@ async fn run(
             stop.request();
             break;
         }
-        let pumped = session.pump(Instant::now(), &mut out);
+        let pumped = session.pump(Instant::now(), &mut out, true);
         if pumped.failed {
             stop.request();
             break;

@@ -1929,6 +1929,10 @@ impl Document {
         out
     }
 
+    pub(crate) fn has_pending_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     pub(crate) fn take_events(&mut self) -> Result<Vec<(u64, RendererEvent)>, ()> {
         if std::mem::take(&mut self.events_overflowed) {
             self.events.clear();
@@ -5069,8 +5073,8 @@ impl Document {
     }
 
     pub(in crate::document) fn record_event(&mut self, event: RendererEvent) {
-        if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_console(&mut self.events) {
-            if !matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. })) {
+        if self.events.len() >= MAX_PENDING_EVENTS && !evict_oldest_diagnostic(&mut self.events) {
+            if !event.is_diagnostic() {
                 self.events_overflowed = true;
             }
             return;
@@ -5081,10 +5085,8 @@ impl Document {
     }
 }
 
-fn evict_oldest_console(events: &mut Vec<(u64, RendererEvent)>) -> bool {
-    let Some(index) = events.iter().position(|(_, event)| {
-        matches!(event, RendererEvent::Browser(BrowserEvent::Console { .. }))
-    }) else {
+fn evict_oldest_diagnostic(events: &mut Vec<(u64, RendererEvent)>) -> bool {
+    let Some(index) = events.iter().position(|(_, event)| event.is_diagnostic()) else {
         return false;
     };
     events.remove(index);
@@ -5127,7 +5129,7 @@ impl From<crate::js::JsError> for TabError {
 
 #[cfg(test)]
 mod tests {
-    use super::{BrowserEvent, MAX_PENDING_EVENTS};
+    use super::{BrowserEvent, MAX_PENDING_EVENTS, RendererEvent};
     use crate::engine::Engine;
     use crate::protocol::{FrameId, Mount, ResponseHead, TabState};
     use crate::test_services::NullServices;
@@ -5168,6 +5170,38 @@ mod tests {
             events.iter().any(|(_, event)| *event == BrowserEvent::Load),
             "the load event must survive a console flood that fills the retained event queue: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_diagnostic_event_is_evicted_instead_of_tripping_overflow() {
+        let mut events = vec![
+            (0, RendererEvent::Browser(BrowserEvent::Load)),
+            (
+                1,
+                RendererEvent::Browser(BrowserEvent::ExceptionThrown {
+                    text: "boom".into(),
+                    filename: "page".into(),
+                    line: 1,
+                    column: 1,
+                }),
+            ),
+        ];
+        assert!(super::evict_oldest_diagnostic(&mut events));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1, RendererEvent::Browser(BrowserEvent::Load));
+    }
+
+    #[test]
+    fn a_state_event_is_never_evicted() {
+        let mut events = vec![(
+            0,
+            RendererEvent::Browser(BrowserEvent::Navigated {
+                url: "https://example.test/".into(),
+                outgoing_name: None,
+            }),
+        )];
+        assert!(!super::evict_oldest_diagnostic(&mut events));
+        assert_eq!(events.len(), 1);
     }
 
     fn eval(engine: &mut Engine, source: &str) -> String {

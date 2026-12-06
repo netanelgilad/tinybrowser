@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::actor::TabId;
 use crate::assignment::{Assignment, AssignmentRegistry};
@@ -352,8 +352,11 @@ impl RendererHandle {
         self.request_shutdown();
         self.interrupt();
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a page turn that ignores its deadline only ends with the thread, so teardown as a whole is capped; after that, waiting on the remaining tasks buys nothing.
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         for mut task in tasks {
-            if timeout(SHUTDOWN_TIMEOUT, &mut task).await.is_err() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || timeout(remaining, &mut task).await.is_err() {
                 task.abort();
                 let _result = task.await;
             }
@@ -476,12 +479,11 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
                 id,
                 body: BrowserCall { assignment, call },
             } => route_service_call(&context, id, assignment, call).await,
-            ServerInput::Notify(RendererNotice::Event {
+            ServerInput::Notify(RendererNotice::Events {
                 assignment,
                 generation,
-                frame,
-                event,
-            }) => route_event(&context, assignment, generation, frame, &event),
+                events,
+            }) => route_events(&context, assignment, generation, events),
             ServerInput::Notify(RendererNotice::WaiterSettled { assignment, id }) => {
                 route_waiter_settled(&context, assignment, id)
             }
@@ -497,17 +499,16 @@ async fn service_task(mut server: BrowserServiceServer, context: ServiceContext)
     }
 }
 
-fn route_event(
+fn route_events(
     context: &ServiceContext,
     assignment: RendererAssignmentId,
     generation: u64,
-    frame: FrameId,
-    event: &RendererEvent,
+    events: Vec<(FrameId, RendererEvent)>,
 ) -> Result<(), RendererViolation> {
     let Some(assignment) = live_assignment(context, assignment)? else {
         return Ok(());
     };
-    if assignment.publish_event(generation, frame, event) {
+    if assignment.publish_events(generation, events) {
         Err(RendererViolation)
     } else {
         Ok(())

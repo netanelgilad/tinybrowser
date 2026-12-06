@@ -2502,15 +2502,17 @@ async fn coordinator_loop(
             Wake::Renderer(Some(RendererWake::WaiterSettled(id))) => {
                 settle_waiter(&server, &mut waiters, id).await;
             }
-            Wake::Renderer(Some(RendererWake::Event(generation, frame, event))) => {
+            Wake::Renderer(Some(RendererWake::Events(generation, events))) => {
                 if generation == tab.mount_generation {
-                    let navigated = matches!(
-                        event,
-                        RendererEvent::Browser(BrowserEvent::Navigated { .. })
-                    );
-                    tab.handle_renderer_event(frame, &event).await;
-                    if navigated {
-                        resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
+                    for (frame, event) in events {
+                        let navigated = matches!(
+                            event,
+                            RendererEvent::Browser(BrowserEvent::Navigated { .. })
+                        );
+                        tab.handle_renderer_event(frame, &event).await;
+                        if navigated {
+                            resolve_frame_waiters(&mut tab, &server, &mut waiters, frame).await;
+                        }
                     }
                 }
             }

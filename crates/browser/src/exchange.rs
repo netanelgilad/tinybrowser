@@ -175,6 +175,17 @@ impl<T> Sender<T> {
         }
     }
 
+    pub(crate) fn room(&self, queue: Queue) -> usize
+    where
+        T: Lane,
+    {
+        if self.is_closed() {
+            0
+        } else {
+            self.channel(queue).capacity()
+        }
+    }
+
     async fn reserve(&self, queue: Queue) -> Result<mpsc::OwnedPermit<T>, Error> {
         let mut closed = self.closed.subscribe();
         if *closed.borrow() {

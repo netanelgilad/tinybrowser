@@ -229,11 +229,11 @@ pub enum RendererNotice {
     StartupFailed {
         message: String,
     },
-    Event {
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — one page turn can queue many events; batching them keeps a flood from filling the bounded renderer queue.
+    Events {
         assignment: RendererAssignmentId,
         generation: u64,
-        frame: FrameId,
-        event: RendererEvent,
+        events: Vec<(FrameId, RendererEvent)>,
     },
     WaiterSettled {
         assignment: RendererAssignmentId,

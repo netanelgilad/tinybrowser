@@ -434,9 +434,13 @@ async fn release_loop(
             (shutdown, !shutting_down)
         };
         if shutdown {
-            process.shutdown().await;
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model — a wedged page turn cannot be interrupted in-process, so one renderer's teardown must not hold back the release of every other renderer's slot.
+            rt::spawn(async move {
+                process.shutdown().await;
+            });
+        } else {
+            drop(process);
         }
-        drop(process);
         if refill {
             fill_spare(&inner);
         }

@@ -16,8 +16,14 @@ const EVENT_SUBSCRIBER_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub(crate) enum RendererWake {
-    Event(u64, FrameId, RendererEvent),
+    Events(u64, Vec<(FrameId, RendererEvent)>),
     WaiterSettled(u64),
+}
+
+impl RendererWake {
+    fn is_diagnostic(&self) -> bool {
+        matches!(self, Self::Events(_, events) if events.iter().all(|(_, event)| event.is_diagnostic()))
+    }
 }
 
 pub(crate) struct Assignment {
@@ -95,13 +101,12 @@ impl Assignment {
         rx
     }
 
-    pub(crate) fn publish_event(
+    pub(crate) fn publish_events(
         &self,
         generation: u64,
-        frame: FrameId,
-        event: &RendererEvent,
+        events: Vec<(FrameId, RendererEvent)>,
     ) -> bool {
-        self.publish(&RendererWake::Event(generation, frame, event.clone()))
+        self.publish(&RendererWake::Events(generation, events))
     }
 
     pub(crate) fn publish_waiter_settled(&self, id: u64) -> bool {
@@ -124,8 +129,12 @@ impl Assignment {
                 Ok(()) => true,
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    saturated = true;
-                    false
+                    if wake.is_diagnostic() {
+                        true
+                    } else {
+                        saturated = true;
+                        false
+                    }
                 }
             });
         saturated

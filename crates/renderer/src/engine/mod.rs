@@ -1214,6 +1214,13 @@ impl Engine {
             .collect())
     }
 
+    #[must_use]
+    pub fn has_pending_events(&self) -> bool {
+        !self.pending_events.is_empty()
+            || !self.deferred_events.is_empty()
+            || self.frames.values().any(Document::has_pending_events)
+    }
+
     pub fn take_renderer_events(&mut self) -> Result<Vec<(FrameId, RendererEvent)>, TabError> {
         let mut out: Vec<(FrameId, RendererEvent)> = std::mem::take(&mut self.pending_events)
             .into_iter()
