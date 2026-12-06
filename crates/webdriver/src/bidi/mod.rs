@@ -1621,3 +1621,111 @@ fn bidi_remote_text(val: &Value) -> String {
         _ => val.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use browser::{FrameId, TabId};
+
+    use super::Navigations;
+
+    fn key(tab: u64) -> (TabId, FrameId) {
+        (TabId::new(tab), FrameId::MAIN)
+    }
+
+    fn request(navs: &mut Navigations, tab: u64) -> String {
+        navs.request(TabId::new(tab), FrameId::MAIN)
+    }
+
+    #[test]
+    fn start_reuses_the_request_id_for_the_same_frame() {
+        let mut navs = Navigations::default();
+        let requested = request(&mut navs, 1);
+        assert_eq!(navs.start(key(1), "https://example.test/a"), requested);
+    }
+
+    #[test]
+    fn start_ignores_a_request_recorded_for_another_tab() {
+        let mut navs = Navigations::default();
+        let requested = request(&mut navs, 1);
+        let started = navs.start(key(2), "https://example.test/b");
+        assert_ne!(started, requested);
+        assert_eq!(navs.same_document(key(1)), requested);
+    }
+
+    #[test]
+    fn start_ignores_a_request_recorded_for_another_frame() {
+        let mut navs = Navigations::default();
+        let other = (TabId::new(1), FrameId::new(1));
+        let requested = navs.request(other.0, other.1);
+        let started = navs.start(key(1), "https://example.test/b");
+        assert_ne!(started, requested);
+        assert_eq!(navs.same_document(other), requested);
+    }
+
+    #[test]
+    fn commit_moves_the_started_navigation_into_the_loading_document() {
+        let mut navs = Navigations::default();
+        let id = navs.start(key(1), "https://example.test/a");
+        assert_eq!(navs.commit(key(1)), Some(id.clone()));
+        assert_eq!(navs.loading(key(1)), Some(id.clone()));
+        assert_eq!(navs.loaded(key(1)), Some(id));
+        assert_eq!(navs.loading(key(1)), None);
+    }
+
+    #[test]
+    fn commit_without_a_started_navigation_clears_a_stale_loading_id() {
+        let mut navs = Navigations::default();
+        let id = navs.start(key(1), "https://example.test/a");
+        assert_eq!(navs.commit(key(1)), Some(id));
+        assert_eq!(navs.commit(key(1)), None);
+        assert_eq!(navs.loading(key(1)), None);
+    }
+
+    #[test]
+    fn same_document_claims_the_requested_id_once() {
+        let mut navs = Navigations::default();
+        let requested = request(&mut navs, 1);
+        assert_eq!(navs.same_document(key(1)), requested);
+        assert_ne!(navs.same_document(key(1)), requested);
+    }
+
+    #[test]
+    fn fail_reports_the_started_url_before_the_requested_id() {
+        let mut navs = Navigations::default();
+        let id = navs.start(key(1), "https://example.test/a");
+        assert_eq!(
+            navs.fail(key(1)),
+            (Some(id), Some("https://example.test/a".to_owned()))
+        );
+        let requested = request(&mut navs, 1);
+        assert_eq!(navs.fail(key(1)), (Some(requested), None));
+        assert_eq!(navs.fail(key(1)), (None, None));
+    }
+
+    #[test]
+    fn request_does_not_replace_the_loading_document_id() {
+        let mut navs = Navigations::default();
+        let loading = navs.start(key(1), "https://example.test/a");
+        assert_eq!(navs.commit(key(1)), Some(loading.clone()));
+        let requested = request(&mut navs, 1);
+        assert_eq!(navs.loading(key(1)), Some(loading.clone()));
+        assert_eq!(navs.for_request(key(1)), Some(requested));
+        let next = navs.start(key(1), "https://example.test/b");
+        assert_eq!(navs.commit(key(1)), Some(next.clone()));
+        assert_eq!(navs.loading(key(1)), Some(next));
+        assert_ne!(navs.loading(key(1)), Some(loading));
+    }
+
+    #[test]
+    fn for_request_prefers_started_then_requested_then_loading() {
+        let mut navs = Navigations::default();
+        let loading = navs.start(key(1), "https://example.test/a");
+        assert_eq!(navs.for_request(key(1)), Some(loading.clone()));
+        assert_eq!(navs.commit(key(1)), Some(loading.clone()));
+        assert_eq!(navs.for_request(key(1)), Some(loading));
+        let requested = request(&mut navs, 1);
+        assert_eq!(navs.for_request(key(1)), Some(requested));
+        let started = navs.start(key(1), "https://example.test/b");
+        assert_eq!(navs.for_request(key(1)), Some(started));
+    }
+}
