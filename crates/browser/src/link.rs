@@ -1070,9 +1070,17 @@ fn sync_dial_read(
     id: renderer::StreamId,
 ) -> ServiceReply {
     // https://fetch.spec.whatwg.org/#concept-stream — an embedded renderer reads a body on its own thread while the browser runtime keeps the stream producer running.
-    let result = pollster::block_on(authority.network.read_stream(assignment, id))
-        .map(|chunk| chunk.map(BodyChunk::new));
+    let result = pollster::block_on(without_task_budget(
+        authority.network.read_stream(assignment, id),
+    ))
+    .map(|chunk| chunk.map(BodyChunk::new));
     ServiceReply::StreamChunk(result)
+}
+
+// https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html — a host read blocks the renderer task, whose cooperative budget is never replenished inside a nested block_on, so the read must opt out or it starves on a ready channel.
+#[cfg(not(target_family = "wasm"))]
+fn without_task_budget<F: Future>(future: F) -> tokio::task::coop::Unconstrained<F> {
+    tokio::task::coop::unconstrained(future)
 }
 
 impl WindowRouter<'_> {
@@ -2146,6 +2154,35 @@ async fn complete_handshake(
 #[cfg(test)]
 mod tests {
     use renderer::SandboxFlags;
+
+    // https://docs.rs/tokio/latest/tokio/task/coop/fn.unconstrained.html
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_sync_body_read_ignores_an_exhausted_task_budget() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            rt::spawn(async {
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+                sender.send(7u8).await.expect("buffered chunk");
+                while tokio::task::coop::has_budget_remaining() {
+                    tokio::task::coop::consume_budget().await;
+                }
+                let mut read = std::pin::pin!(super::without_task_budget(receiver.recv()));
+                let waker = std::task::Waker::noop();
+                let mut context = std::task::Context::from_waker(waker);
+                assert_eq!(
+                    read.as_mut().poll(&mut context),
+                    std::task::Poll::Ready(Some(7)),
+                    "a buffered chunk is ready no matter how much budget the caller spent"
+                );
+            })
+            .await
+            .expect("read task");
+        });
+    }
 
     // https://html.spec.whatwg.org/multipage/browsers.html#sandboxing
     #[test]
