@@ -6,8 +6,42 @@
 {
   // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
   const __tbNow = () => host.__tbPerformanceNow();
-  // https://w3c.github.io/hr-time/#dom-performance-timeorigin
-  const __tbTimeOrigin = Date.now() - __tbNow();
+  // https://w3c.github.io/hr-time/#dfn-time-origin
+  const __tbTimeOrigin = host.__tbWallNow() - __tbNow();
+  // https://tc39.es/ecma262/#sec-date.now
+  const __tbCurrentTime = () => __tbTimeOrigin + __tbNow();
+  if (host.__tbClockIsManual) {
+    const __tbNativeDate = Date;
+    const __tbDateToString = __tbNativeDate.prototype.toString;
+    const __tbMathFloor = Math.floor;
+    const __tbConstruct = Reflect.construct;
+    const __tbReflectGet = Reflect.get;
+    const __tbDateNow = () => __tbMathFloor(__tbCurrentTime());
+    const __tbDateProxy = new Proxy(__tbNativeDate, {
+      apply(target, _thisArg, _args) {
+        const now = new target(__tbCurrentTime());
+        return __tbApply(__tbDateToString, now, []);
+      },
+      construct(target, args, newTarget) {
+        return __tbConstruct(
+          target,
+          args.length === 0 ? [__tbCurrentTime()] : args,
+          newTarget,
+        );
+      },
+      get(target, key, receiver) {
+        if (key === 'now') return __tbDateNow;
+        return __tbReflectGet(target, key, receiver);
+      },
+    });
+    __tbDefineProperty(__tbNativeDate, 'now', {
+      value: __tbDateNow, writable: true, enumerable: false, configurable: true,
+    });
+    __tbDefineProperty(__tbNativeDate.prototype, 'constructor', {
+      value: __tbDateProxy, writable: true, enumerable: false, configurable: true,
+    });
+    globalThis.Date = __tbDateProxy;
+  }
 
   const __tbEntryData = host.slots('tinybrowser.performanceentry');
   const __tbObserverData = host.slots('tinybrowser.performanceobserver');

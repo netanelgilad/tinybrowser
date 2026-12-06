@@ -564,7 +564,8 @@ impl HarnessClock {
     }
 
     fn elapsed(&self) -> std::time::Duration {
-        std::time::Duration::from_nanos(self.offset_nanos.load(Ordering::Relaxed))
+        self.monotonic_base.elapsed()
+            + std::time::Duration::from_nanos(self.offset_nanos.load(Ordering::Relaxed))
     }
 }
 
@@ -1229,6 +1230,35 @@ mod tests {
             "a file without .sub. is not a template"
         );
         std::fs::remove_dir_all(&root).expect("root removed");
+    }
+
+    #[test]
+    fn the_manual_clock_advances_with_real_time_and_timer_jumps() {
+        use std::time::Duration;
+
+        use net::ClockSource as _;
+
+        let clock = super::HarnessClock::new();
+        let monotonic_start = clock.monotonic();
+        let wall_start = clock.wall();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start)
+                >= Duration::from_millis(4),
+            "real time moves the monotonic clock between timer jumps"
+        );
+        assert!(
+            clock
+                .wall()
+                .duration_since(wall_start)
+                .is_ok_and(|elapsed| elapsed >= Duration::from_millis(4)),
+            "real time moves the wall clock between timer jumps"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start) >= Duration::from_secs(2),
+            "a timer jump adds to the real elapsed time"
+        );
     }
 
     #[test]

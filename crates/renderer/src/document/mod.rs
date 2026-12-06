@@ -2459,6 +2459,8 @@ impl Document {
     }
 
     fn reset_js_realm(&mut self) {
+        // https://w3c.github.io/hr-time/#dfn-time-origin
+        self.world.borrow_mut().reset_time_origin();
         // https://html.spec.whatwg.org/multipage/webappapis.html#concept-task-runnable
         for task in self.tasks.take_all() {
             match task {
@@ -5140,6 +5142,49 @@ mod tests {
 
     fn eval(engine: &mut Engine, source: &str) -> String {
         engine.eval_in(FrameId::MAIN, source).expect("evaluate")
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    #[test]
+    fn a_navigation_starts_a_new_time_origin() {
+        let clock = Arc::new(crate::test_services::ManualClock::new());
+        let services = Arc::new(NullServices::with_clock(net::Clock::new(Arc::clone(
+            &clock,
+        ))));
+        let mut engine = Engine::new(
+            services,
+            Arc::new(crate::js::Stop::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            net::ValidIdentity::default(),
+        );
+        let mount = |body: &str| Mount {
+            head: ResponseHead::local(
+                "https://example.test/page".parse().expect("URL"),
+                Some("text/html".into()),
+                None,
+            ),
+            tab: TabState::default(),
+            body: body.as_bytes().to_vec(),
+        };
+        engine
+            .mount_frame(FrameId::MAIN, &mount("<!doctype html><p>one</p>"))
+            .expect("first mount");
+        let _ = engine.drain_ready();
+        let first: f64 = eval(&mut engine, "performance.timeOrigin")
+            .parse()
+            .expect("first time origin");
+        clock.advance_ms(1500);
+        engine
+            .mount_frame(FrameId::MAIN, &mount("<!doctype html><p>two</p>"))
+            .expect("second mount");
+        let _ = engine.drain_ready();
+        let second: f64 = eval(&mut engine, "performance.timeOrigin")
+            .parse()
+            .expect("second time origin");
+        assert!(
+            second - first >= 1499.0,
+            "a navigation starts a new time origin: {first} -> {second}"
+        );
     }
 
     // https://html.spec.whatwg.org/multipage/rendering.html#the-noscript-element

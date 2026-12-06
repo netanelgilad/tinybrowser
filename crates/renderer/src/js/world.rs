@@ -2234,6 +2234,11 @@ impl World {
         }
     }
 
+    // https://w3c.github.io/hr-time/#dfn-time-origin
+    pub(crate) fn reset_time_origin(&mut self) {
+        self.hr_origin = self.runtime.clock.monotonic();
+    }
+
     // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
     pub(crate) fn hr_now(&self) -> f64 {
         let millis = self

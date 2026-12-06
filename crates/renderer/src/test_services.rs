@@ -9,6 +9,45 @@ use crate::protocol::{
     MessagingHost, NetworkHost, StorageChange, StorageError, StorageHost, StorageKind,
 };
 
+pub(crate) struct ManualClock {
+    epoch: std::time::SystemTime,
+    monotonic_base: std::time::Instant,
+    offset: std::sync::atomic::AtomicU64,
+}
+
+impl ManualClock {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: std::time::SystemTime::now(),
+            monotonic_base: std::time::Instant::now(),
+            offset: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn advance_ms(&self, millis: u64) {
+        self.offset
+            .fetch_add(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.offset.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl net::ClockSource for ManualClock {
+    fn wall(&self) -> std::time::SystemTime {
+        self.epoch + self.elapsed()
+    }
+
+    fn monotonic(&self) -> std::time::Instant {
+        self.monotonic_base + self.elapsed()
+    }
+
+    fn is_manual(&self) -> bool {
+        true
+    }
+}
+
 // https://html.spec.whatwg.org/multipage/scripting.html#list-of-scripts-that-will-execute-when-the-document-has-finished-parsing
 #[derive(Default)]
 pub(crate) struct HeldScripts {
@@ -70,9 +109,17 @@ pub(crate) struct NullServices {
     local_window: Mutex<Option<crate::protocol::LocalWindowInit>>,
     hanging_dial: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
     held_scripts: Option<Arc<HeldScripts>>,
+    clock: net::Clock,
 }
 
 impl NullServices {
+    pub(crate) fn with_clock(clock: net::Clock) -> Self {
+        Self {
+            clock,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn hanging_dial(started: Arc<AtomicBool>, cancelled: Arc<AtomicBool>) -> Self {
         Self {
             hanging_dial: Some((started, cancelled)),
@@ -106,6 +153,10 @@ impl NullServices {
 }
 
 impl NetworkHost for NullServices {
+    fn clock(&self) -> net::Clock {
+        self.clock.clone()
+    }
+
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         if let Some(held) = &self.held_scripts {
             held.pending

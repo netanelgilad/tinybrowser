@@ -2240,7 +2240,7 @@ mod realm_tests {
     use crate::js::Stop;
     use crate::js::{JsRealm, SharedJsRuntime, World};
     use crate::protocol::{BrowserServices, FrameId};
-    use crate::test_services::NullServices;
+    use crate::test_services::{ManualClock, NullServices};
 
     fn world_with_document(
         js_runtime: &SharedJsRuntime,
@@ -3147,6 +3147,53 @@ mod realm_tests {
             eval("reads.join()"),
             "behavior,left,top",
             "each member is read once, inherited members first, then in lexicographic order"
+        );
+        drop(realm);
+        drop(shared);
+    }
+
+    // https://w3c.github.io/hr-time/#dfn-current-high-resolution-time
+    #[test]
+    fn date_and_performance_advance_with_the_same_virtual_clock() {
+        let clock = Arc::new(ManualClock::new());
+        let services: Arc<dyn BrowserServices> = Arc::new(NullServices::with_clock(
+            net::Clock::new(Arc::clone(&clock)),
+        ));
+        let shared = SharedJsRuntime::default();
+        let stop = Arc::new(Stop::new());
+        let documents = Rc::new(RefCell::new(crate::documents::DocumentStore::default()));
+        let registry = Rc::new(RefCell::new(crate::js::RealmRegistry::default()));
+        let world = world_with_document(
+            &shared,
+            &services,
+            &documents,
+            &registry,
+            "https://a.test/",
+            "<!doctype html><p></p>",
+        );
+        let realm = JsRealm::new(&shared.handle(), world, stop).expect("realm");
+        let eval = |source: &str| realm.eval(source).expect("eval");
+        eval("window.perf0 = performance.now(); window.date0 = Date.now()");
+        clock.advance_ms(1500);
+        assert_eq!(
+            eval("performance.now() - perf0"),
+            "1500",
+            "performance.now measured the advanced virtual time"
+        );
+        assert_eq!(
+            eval("Date.now() - date0"),
+            "1500",
+            "Date.now advanced with the same virtual clock as performance.now"
+        );
+        assert_eq!(
+            eval("Math.abs(performance.timeOrigin + performance.now() - Date.now()) <= 1"),
+            "true",
+            "the time origin and Date.now share the clock"
+        );
+        assert_eq!(
+            eval("Math.abs(new Date().getTime() - Date.now()) <= 1"),
+            "true",
+            "constructing a Date reads the same clock"
         );
         drop(realm);
         drop(shared);
