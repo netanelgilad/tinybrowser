@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "apps": "0.0.1-beta.148",
+    "apps": "0.0.1-beta.116",
     "@tinybrowser/wasm": "^0.0.17"
   },
   "devDependencies": {

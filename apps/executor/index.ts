@@ -65,60 +65,31 @@ import {
 
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 
-const sessionIdSchema = string({
-  minLength: 1,
-  description:
-    "Stable session identifier. A session owns its cookies, localStorage, indexedDB, tab history, and sessionStorage.",
-});
+const sessionIdSchema = string({ minLength: 1 });
 
-const tabIdSchema = string({
-  minLength: 1,
-  description:
-    'Tab identifier inside the session. Each tab keeps its own history and sessionStorage. Defaults to "main".',
-}).default("main");
+const tabIdSchema = string({ minLength: 1 }).default("main");
 
-const urlSchema = string({
-  minLength: 1,
-  description: "Absolute http(s) URL to open.",
-});
+const urlSchema = string({ minLength: 1 });
 
-const waitUntilSchema = string({
-  description:
-    'When navigation counts as settled: "load" (default), "domcontentloaded", "networkidle", or "quiet".',
-}).optional();
+const waitUntilSchema = string().optional();
 
-const timeoutMsSchema = number({
-  description:
-    "Navigation budget in milliseconds. Defaults to tinybrowser's 25000 ms.",
-}).optional();
+const timeoutMsSchema = number().optional();
 
-const maxStepsSchema = number({
-  description:
-    "Maximum engine steps for the navigation. Defaults to tinybrowser's 10000.",
-}).optional();
+const maxStepsSchema = number().optional();
 
-const maxCharsSchema = number({
-  description:
-    "Maximum characters returned in text or Markdown. Larger results are truncated and saved as a paged artifact.",
-}).optional();
+const maxCharsSchema = number().optional();
 
 const cookieSchema = object({
   name: string(),
   value: string(),
   domain: string(),
   path: string(),
-  expires: number({
-    description: "Unix seconds, or -1 for a session cookie.",
-  }),
+  expires: number(),
   httpOnly: boolean(),
   secure: boolean(),
-  sameSite: string({
-    description: '"Strict", "Lax", or "None".',
-  }),
+  sameSite: string(),
   hostOnly: boolean().optional(),
-  sameSiteRaw: string({
-    description: 'Only "Default" when present.',
-  }).optional(),
+  sameSiteRaw: string().optional(),
   partitionKey: string().optional(),
 });
 
@@ -176,9 +147,7 @@ const tabSummarySchema = object({
 const viewportSchema = object({
   width: number(),
   height: number(),
-  deviceScaleFactor: number({
-    description: "Device pixels per CSS pixel. Defaults to 1.",
-  }).optional(),
+  deviceScaleFactor: number().optional(),
 });
 
 const headerSchema = object({
@@ -193,9 +162,7 @@ const profileSchema = object({
   extraHeaders: array(headerSchema).optional(),
   blockedUrls: array(string()).optional(),
   initScripts: array(string()).optional(),
-  dialogPolicy: string({
-    description: '"accept" or "dismiss". Defaults to "dismiss".',
-  }).optional(),
+  dialogPolicy: string().optional(),
 });
 
 const sessionInfoOutput = object({
@@ -669,17 +636,11 @@ const navigate = mutation(
       sessionId: sessionIdSchema,
       tabId: tabIdSchema,
       url: urlSchema,
-      userAgent: string({
-        description:
-          "Override the session user agent for this call and future calls.",
-      }).optional(),
+      userAgent: string().optional(),
       waitUntil: waitUntilSchema,
       timeoutMs: timeoutMsSchema,
       maxSteps: maxStepsSchema,
-      includeSnapshot: boolean({
-        description:
-          "Capture an accessibility snapshot after navigation and persist its refs.",
-      }).optional(),
+      includeSnapshot: boolean().optional(),
       maxChars: maxCharsSchema,
     }),
     output: navigationOutput,
@@ -738,9 +699,7 @@ const read = mutation(
       url: urlSchema.optional(),
       sessionId: sessionIdSchema.optional(),
       tabId: tabIdSchema,
-      onlyMainContent: boolean({
-        description: "Extract main content only. Defaults to true.",
-      }).optional(),
+      onlyMainContent: boolean().optional(),
       maxChars: maxCharsSchema,
       waitUntil: waitUntilSchema,
       timeoutMs: timeoutMsSchema,
@@ -831,12 +790,8 @@ const snapshot = mutation(
       url: urlSchema.optional(),
       sessionId: sessionIdSchema.optional(),
       tabId: tabIdSchema,
-      interactiveOnly: boolean({
-        description: "Include only actionable nodes and their labels.",
-      }).optional(),
-      includeFrames: boolean({
-        description: "Include nodes inside iframes. Defaults to false.",
-      }).optional(),
+      interactiveOnly: boolean().optional(),
+      includeFrames: boolean().optional(),
       maxChars: maxCharsSchema,
       waitUntil: waitUntilSchema,
       timeoutMs: timeoutMsSchema,
@@ -992,15 +947,9 @@ const screenshot = mutation(
       url: urlSchema.optional(),
       sessionId: sessionIdSchema.optional(),
       tabId: tabIdSchema,
-      type: string({
-        description: '"png" (default) or "jpeg".',
-      }).optional(),
-      quality: number({
-        description: "JPEG quality from 0 to 100. Defaults to 90.",
-      }).optional(),
-      fullPage: boolean({
-        description: "Capture the full scrollable page.",
-      }).optional(),
+      type: string().optional(),
+      quality: number().optional(),
+      fullPage: boolean().optional(),
       clip: clipSchema.optional(),
       omitBackground: boolean().optional(),
       width: number().optional(),
@@ -1111,10 +1060,7 @@ const act = mutation(
     input: object({
       sessionId: sessionIdSchema,
       tabId: tabIdSchema,
-      snapshotId: string({
-        description:
-          "Snapshot the refs came from. Omit only when the stored tab snapshot is still current.",
-      }).optional(),
+      snapshotId: string().optional(),
       actions: array(json()),
       maxChars: maxCharsSchema,
       interactiveOnly: boolean().optional(),
@@ -1186,17 +1132,9 @@ const evaluate = mutation(
       sessionId: sessionIdSchema,
       tabId: tabIdSchema,
       url: urlSchema.optional(),
-      script: string({
-        description:
-          "JavaScript source to evaluate in the page's main world. The result is returned as text.",
-      }),
-      evalTimeoutMs: number({
-        description: "Evaluation budget in milliseconds. Defaults to 5000.",
-      }).optional(),
-      navigationTimeoutMs: number({
-        description:
-          "Navigation budget in milliseconds. Defaults to tinybrowser's 25000 ms.",
-      }).optional(),
+      script: string(),
+      evalTimeoutMs: number().optional(),
+      navigationTimeoutMs: number().optional(),
       waitUntil: waitUntilSchema,
     }),
     output: evalOutput,
@@ -1327,9 +1265,7 @@ const logs = mutation(
     input: object({
       sessionId: sessionIdSchema,
       tabId: tabIdSchema,
-      kind: string({
-        description: '"console", "pageerror", or "network".',
-      }).optional(),
+      kind: string().optional(),
       unreadOnly: boolean().optional(),
       markRead: boolean().optional(),
       pageSize: number().optional(),
@@ -1428,9 +1364,7 @@ const configure = mutation(
       extraHeaders: array(headerSchema).optional(),
       blockedUrls: array(string()).optional(),
       initScripts: array(string()).optional(),
-      dialogPolicy: string({
-        description: '"accept" or "dismiss".',
-      }).optional(),
+      dialogPolicy: string().optional(),
     }),
     output: sessionInfoOutput,
   },
@@ -1539,9 +1473,7 @@ const importState = mutation(
     input: object({
       sessionId: sessionIdSchema,
       tabId: tabIdSchema,
-      userAgent: string({
-        description: "User agent to store for the session.",
-      }).optional(),
+      userAgent: string().optional(),
       storageState: storageStateSchema,
       tabState: tabStateSchema.optional(),
       tabs: array(tabStateEntrySchema).optional(),
