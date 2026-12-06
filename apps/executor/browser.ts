@@ -423,7 +423,7 @@ export async function withEphemeralTab<T>(
   const context = engine.createContext(
     profile.userAgent === undefined
       ? {}
-      : { identity: { userAgent: profile.userAgent } },
+      : { userAgent: profile.userAgent },
   );
   const tab = context.openTab();
   const owner = tab.owner();
