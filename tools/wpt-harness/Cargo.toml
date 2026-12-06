@@ -16,17 +16,18 @@ path = "src/main.rs"
 
 [dependencies]
 wpt-report = { workspace = true }
-# The real page engine, hosted in this process instead of a renderer child.
+# The real browser: the in-process lane drives its embedded renderer carrier so
+# fetch, history, popups, storage events and BroadcastChannel are the shipped
+# implementations, not harness copies.
+browser = { workspace = true }
 renderer = { workspace = true }
 net = { workspace = true }
-dial = { workspace = true }
-webstorage = { workspace = true }
 bytes = "1"
 http-body-util = "0.1"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.53", default-features = false, features = ["rt", "time"] }
+tokio = { version = "1.53", default-features = false, features = ["rt", "sync", "time"] }
 url = "2"
 # `uuid()` in `.sub.headers`: wptserve substitutes a fresh UUID v4.
 uuid = { version = "1", features = ["v4"] }

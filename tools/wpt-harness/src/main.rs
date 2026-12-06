@@ -119,7 +119,6 @@ fn main() {
     let cases = match suite::select(
         &options.root,
         &options.paths,
-        &options.content_types,
         &suite::Selection {
             offset: options.offset,
             limit: options.limit,
@@ -307,7 +306,6 @@ fn run_pending(
         eprintln!("wpt-harness: fonts/Ahem.ttf contains no font family");
         std::process::exit(2);
     }
-    let ahem = &ahem;
     std::thread::scope(|scope| {
         let monitor = &watchdog;
         scope.spawn(move || {
@@ -333,8 +331,6 @@ fn run_pending(
             let next = &next;
             let watchdog = &watchdog;
             scope.spawn(move || {
-                let mut fonts = renderer::Fonts::default();
-                fonts.register_font(ahem.clone());
                 let virtual_time = options.clock == Clock::Paused;
                 while let Some(&index) = pending.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let case = &cases[index];
@@ -347,12 +343,11 @@ fn run_pending(
                         &options.root,
                         options.content_types.clone(),
                         options.budgets,
-                        &fonts,
                         options.sidecar,
                         virtual_time,
                     );
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        session.run(case, virtual_time)
+                        session.run(case)
                     }));
                     let outcome = result.unwrap_or_else(|_| {
                         Box::leak(Box::new(session));

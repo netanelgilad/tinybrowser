@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,10 +11,7 @@ pub use wpt_report::Kind;
 #[derive(Clone, Debug)]
 pub struct TestCase {
     pub relative: String,
-    pub source: String,
     pub kind: Kind,
-    pub bytes: Vec<u8>,
-    pub content_type: String,
     pub long_timeout: bool,
     pub refs: Vec<Reference>,
     pub fuzzy: Option<Fuzzy>,
@@ -58,7 +54,6 @@ pub struct Selection {
 pub fn select(
     root: &Path,
     paths: &[String],
-    content_types: &HashMap<String, String>,
     selection: &Selection,
 ) -> io::Result<Vec<TestCase>> {
     let manifest = read_manifest(root)?;
@@ -98,7 +93,7 @@ pub fn select(
         .skip(selection.offset)
         .take(selection.limit)
     {
-        cases.push(item.materialize(root, content_types)?);
+        cases.push(item.materialize());
     }
     Ok(cases)
 }
@@ -124,43 +119,19 @@ struct Item {
     source: String,
     kind: Kind,
     long_timeout: bool,
-    wrapper: Option<Wrapper>,
     refs: Vec<Reference>,
     fuzzy: Option<Fuzzy>,
 }
 
 impl Item {
-    fn materialize(
-        self,
-        root: &Path,
-        content_types: &HashMap<String, String>,
-    ) -> io::Result<TestCase> {
-        let bytes = fs::read(root.join(&self.source)).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read {}: {error}", self.source),
-            )
-        })?;
-        let (bytes, content_type) = if let Some(wrapper) = self.wrapper {
-            let js_url = js_url(&self.relative);
-            (
-                wrapper.render(&bytes, &js_url).into_bytes(),
-                "text/html".to_owned(),
-            )
-        } else {
-            let content_type = content_type_for(Path::new(&self.source), content_types);
-            (bytes, content_type)
-        };
-        Ok(TestCase {
+    fn materialize(self) -> TestCase {
+        TestCase {
             relative: self.relative,
-            source: self.source,
             kind: self.kind,
-            bytes,
-            content_type,
             long_timeout: self.long_timeout,
             refs: self.refs,
             fuzzy: self.fuzzy,
-        })
+        }
     }
 }
 
@@ -226,9 +197,9 @@ fn collect_leaf(
         }
         let url = entry[0].as_str().unwrap_or(path);
         let url_path = url.split('?').next().unwrap_or(url);
-        let (source, wrapper) = match Wrapper::for_url(url_path) {
-            Some((wrapper, source)) => (source, Some(wrapper)),
-            None => (url_path.trim_start_matches('/').to_owned(), None),
+        let source = match Wrapper::for_url(url_path) {
+            Some((_wrapper, source)) => source,
+            None => url_path.trim_start_matches('/').to_owned(),
         };
         if !matches_requested(paths, &source, url_path) {
             continue;
@@ -246,7 +217,6 @@ fn collect_leaf(
             source,
             kind,
             long_timeout: props.get("timeout").and_then(Value::as_str) == Some("long"),
-            wrapper,
             refs: Vec::new(),
             fuzzy: None,
         });
@@ -322,7 +292,6 @@ fn collect_reftest(
             source: path.to_owned(),
             kind,
             long_timeout,
-            wrapper: None,
             refs,
             fuzzy: extras.and_then(parse_fuzzy),
         });
@@ -376,24 +345,6 @@ fn matches_requested(paths: &[String], source: &str, url_path: &str) -> bool {
     })
 }
 
-fn js_url(document: &str) -> String {
-    let path = document
-        .split('?')
-        .next()
-        .unwrap_or(document)
-        .trim_start_matches('/');
-    let base = path.strip_suffix(".html").unwrap_or(path);
-    format!("/{base}.js")
-}
-
-pub(crate) fn content_type_for(path: &Path, content_types: &HashMap<String, String>) -> String {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .and_then(|extension| content_types.get(extension))
-        .cloned()
-        .unwrap_or_else(|| "application/octet-stream".to_owned())
-}
-
 #[must_use]
 pub fn default_root() -> PathBuf {
     PathBuf::from("third_party/wpt")
@@ -401,7 +352,6 @@ pub fn default_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs;
 
     use super::{Kind, Relation, Selection, select};
@@ -496,17 +446,10 @@ mod tests {
         root
     }
 
-    fn types() -> HashMap<String, String> {
-        HashMap::from([
-            ("html".to_owned(), "text/html".to_owned()),
-            ("js".to_owned(), "text/javascript".to_owned()),
-        ])
-    }
-
     #[test]
-    fn the_manifest_decides_type_timeout_and_wrapper() {
+    fn the_manifest_decides_kind_and_timeout() {
         let root = checkout("all");
-        let cases = select(&root, &["dom/nodes".into()], &types(), &all()).expect("selection");
+        let cases = select(&root, &["dom/nodes".into()], &all()).expect("selection");
         let ids: Vec<&str> = cases.iter().map(|case| case.relative.as_str()).collect();
         assert_eq!(
             ids,
@@ -523,26 +466,10 @@ mod tests {
         let multi = &cases[0];
         assert_eq!(multi.kind, Kind::Testharness);
         assert!(multi.long_timeout, "the manifest marks the long timeout");
-        assert_eq!(multi.source, "dom/nodes/multi.any.js");
-        assert_eq!(multi.content_type, "text/html");
-        let html = String::from_utf8(multi.bytes.clone()).expect("wrapper is UTF-8");
-        assert!(html.contains("self.GLOBAL"));
-        assert!(html.contains("<meta name=\"timeout\" content=\"long\">"));
-        assert!(html.contains("<script src=\"/dom/nodes/multi.any.js\"></script>"));
-
         assert_eq!(cases[1].kind, Kind::Testharness);
-        assert_eq!(cases[1].content_type, "text/html");
         assert!(!cases[1].long_timeout);
 
-        let window = String::from_utf8(cases[2].bytes.clone()).expect("wrapper is UTF-8");
-        assert!(
-            !window.contains("self.GLOBAL"),
-            "window.js has its own wrapper"
-        );
-        assert!(window.contains("/dom/nodes/window.window.js"));
-
-        let crash =
-            select(&root, &["crashtests".into()], &types(), &all()).expect("crashtest selection");
+        let crash = select(&root, &["crashtests".into()], &all()).expect("crashtest selection");
         assert_eq!(crash.len(), 1);
         assert_eq!(crash[0].kind, Kind::Crashtest);
         assert!(crash[0].long_timeout);
@@ -552,12 +479,11 @@ mod tests {
     #[test]
     fn a_reftest_carries_its_references_and_fuzzy_tolerance() {
         let root = checkout("reftest");
-        let cases = select(&root, &["css".into()], &types(), &all()).expect("selection");
+        let cases = select(&root, &["css".into()], &all()).expect("selection");
         assert_eq!(cases.len(), 1);
         let case = &cases[0];
         assert_eq!(case.kind, Kind::Reftest);
         assert_eq!(case.relative, "css/example.html");
-        assert_eq!(case.source, "css/example.html");
         assert_eq!(case.refs.len(), 2);
         assert_eq!(case.refs[0].source, "css/example-ref.html");
         assert_eq!(case.refs[0].relation, Relation::Match);
@@ -580,7 +506,7 @@ mod tests {
             serde_json::to_vec(&manifest).expect("manifest"),
         )
         .expect("manifest written");
-        let cases = select(&root, &["t.html".into()], &types(), &all()).expect("selection");
+        let cases = select(&root, &["t.html".into()], &all()).expect("selection");
         assert_eq!(cases[0].kind, Kind::Testdriver);
         fs::remove_dir_all(&root).expect("checkout removed");
     }
@@ -600,12 +526,11 @@ mod tests {
             serde_json::to_vec(&manifest).expect("manifest"),
         )
         .expect("manifest written");
-        let cases = select(&root, &["r.html".into()], &types(), &all()).expect("selection");
+        let cases = select(&root, &["r.html".into()], &all()).expect("selection");
         assert_eq!(cases[0].kind, Kind::Testdriver);
         let without = select(
             &root,
             &["r.html".into()],
-            &types(),
             &Selection {
                 offset: 0,
                 limit: usize::MAX,
@@ -625,7 +550,7 @@ mod tests {
     fn chunks_partition_the_selection_and_testdriver_can_be_left_out() {
         let root = checkout("chunks");
         let paths = ["dom".to_string(), "css".into(), "crashtests".into()];
-        let whole = select(&root, &paths, &types(), &all()).expect("selection");
+        let whole = select(&root, &paths, &all()).expect("selection");
 
         let mut seen = Vec::new();
         for index in 0..2 {
@@ -636,7 +561,7 @@ mod tests {
                 exclude_testdriver: false,
                 exclude: Vec::new(),
             };
-            let cases = select(&root, &paths, &types(), &shard).expect("chunk");
+            let cases = select(&root, &paths, &shard).expect("chunk");
             seen.extend(cases.into_iter().map(|case| case.relative));
         }
         seen.sort();
@@ -647,7 +572,6 @@ mod tests {
         let mut without = select(
             &root,
             &paths,
-            &types(),
             &Selection {
                 offset: 0,
                 limit: usize::MAX,
@@ -674,13 +598,13 @@ mod tests {
     fn paths_select_files_directories_and_sources() {
         let root = checkout("paths");
         assert_eq!(
-            select(&root, &["dom/nodes/plain.html".into()], &types(), &all())
+            select(&root, &["dom/nodes/plain.html".into()], &all())
                 .expect("file")
                 .len(),
             1
         );
         assert_eq!(
-            select(&root, &["dom/nodes/multi.any.js".into()], &types(), &all())
+            select(&root, &["dom/nodes/multi.any.js".into()], &all())
                 .expect("source name")
                 .len(),
             1
@@ -689,7 +613,6 @@ mod tests {
             select(
                 &root,
                 &["dom/nodes/multi.any.html".into()],
-                &types(),
                 &all()
             )
             .expect("test URL")
@@ -703,7 +626,7 @@ mod tests {
             exclude_testdriver: false,
             exclude: Vec::new(),
         };
-        let sliced = select(&root, &["dom/nodes".into()], &types(), &window).expect("slice");
+        let sliced = select(&root, &["dom/nodes".into()], &window).expect("slice");
         assert_eq!(sliced.len(), 1);
         assert_eq!(sliced[0].relative, "dom/nodes/multi.any.html");
         let excluded = Selection {
@@ -711,7 +634,7 @@ mod tests {
             ..all()
         };
         let kept =
-            select(&root, &["dom/nodes".into()], &types(), &excluded).expect("excluded selection");
+            select(&root, &["dom/nodes".into()], &excluded).expect("excluded selection");
         assert!(
             kept.iter()
                 .all(|case| case.relative != "dom/nodes/multi.any.html")
@@ -721,11 +644,11 @@ mod tests {
             ..all()
         };
         assert!(
-            select(&root, &["dom/nodes".into()], &types(), &excluded_dir)
+            select(&root, &["dom/nodes".into()], &excluded_dir)
                 .expect("excluded directory")
                 .is_empty()
         );
-        assert!(select(&root, &["missing".into()], &types(), &all()).is_err());
+        assert!(select(&root, &["missing".into()], &all()).is_err());
         fs::remove_dir_all(&root).expect("checkout removed");
     }
 }
