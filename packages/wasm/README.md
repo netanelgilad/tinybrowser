@@ -217,6 +217,7 @@ interface NavigationResult {
     | "domcontentloaded"
     | "networkidle"
     | "quiet"
+    | "fragment"
     | "timeout"
     | "aborted"
     | "step-cap"
@@ -237,6 +238,8 @@ A network navigation fills `status` and `headers` from the response it mounted.
 
 `ok` is true only when the driver reached the requested `waitUntil` condition.
 It is false for `timeout`, `aborted`, `step-cap`, and `navigation-failed`. A
+fragment navigation resolves immediately with reason `fragment` and no
+`status` or `headers`, like a same-document `page.goto` in Playwright. A
 timeout or an `AbortSignal` stops waiting without touching the page's
 in-flight `fetch()` calls
 (<https://fetch.spec.whatwg.org/#fetch-method>). A new navigation replaces the

@@ -10,10 +10,10 @@ use renderer::{FrameId, HistoryHandling, RemoteValue, ScriptSource};
 use crate::ax;
 use crate::bindings::exports::tinybrowser::browser::engine::{
     AxNode, AxTree, AxTreeOptions, ContentSize, DomError, Event, Exception as WitException,
-    Frame as WitFrame, FrameEvent, GuestTab, HistoryEntry as WitHistoryEntry,
-    HistoryHandling as WitHistoryHandling, InputEvent, NavigationResponse, NavigationStart,
-    NodeHandle, NodeState, OriginStorage, Rect, RenderedFrame, ScreenshotFormat, ScreenshotRequest,
-    StorageEntry, TabState as WitTabState, UploadFile,
+    Frame as WitFrame, FrameEvent, GotoOutcome as WitGotoOutcome, GuestTab,
+    HistoryEntry as WitHistoryEntry, HistoryHandling as WitHistoryHandling, InputEvent,
+    NavigationResponse, NavigationStart, NodeHandle, NodeState, OriginStorage, Rect, RenderedFrame,
+    ScreenshotFormat, ScreenshotRequest, StorageEntry, TabState as WitTabState, UploadFile,
 };
 use crate::input;
 use crate::runtime;
@@ -220,9 +220,14 @@ impl GuestTab for Tab {
             .map_err(|error| error.to_string())
     }
 
-    fn goto(&self, url: String) -> Result<(), String> {
+    fn goto(&self, url: String) -> Result<WitGotoOutcome, String> {
         self.ensure_open()?;
-        runtime::drive_sync(self.handle.goto(&url))?.map_err(|error| error.to_string())
+        let outcome =
+            runtime::drive_sync(self.handle.goto(&url))?.map_err(|error| error.to_string())?;
+        Ok(match outcome {
+            browser::GotoOutcome::CrossDocument => WitGotoOutcome::CrossDocument,
+            browser::GotoOutcome::Fragment => WitGotoOutcome::Fragment,
+        })
     }
 
     fn back(&self) -> Result<bool, String> {

@@ -454,6 +454,13 @@ interface engine {
         replace,
     }
 
+    /// What a `goto` navigated: a new document, or only the current
+    /// document's URL fragment.
+    enum goto-outcome {
+        cross-document,
+        fragment,
+    }
+
     record frame-event {
         /// Frame the event happened in; `0` is the tab's main frame.
         frame: u64,
@@ -582,8 +589,10 @@ interface engine {
         /// Navigates the tab to `url` through the component's fetch core.
         ///
         /// Follows redirects and applies cookies and `Sec-Fetch-*` headers
-        /// before mounting the resulting document on the next `step`.
-        goto: func(url: string) -> result<_, string>;
+        /// before mounting the resulting document on the next `step`. A URL
+        /// that differs from the current document only by fragment navigates
+        /// within the document instead of fetching.
+        goto: func(url: string) -> result<goto-outcome, string>;
         /// Navigates to the previous history entry if available.
         back: func() -> result<bool, string>;
         /// Navigates to the next history entry if available.

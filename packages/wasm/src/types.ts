@@ -91,6 +91,8 @@ export interface WitTabState {
 
 export type RawHistoryHandling = "push" | "replace";
 
+export type RawGotoOutcome = "cross-document" | "fragment";
+
 export type ConsoleLevel =
   | "log"
   | "debug"
@@ -392,7 +394,7 @@ export interface RawContext extends Partial<Disposable> {
 
 export interface RawTab extends Partial<Disposable> {
   mount(url: string, html: string): void;
-  goto(url: string): void;
+  goto(url: string): RawGotoOutcome;
   back(): boolean;
   forward(): boolean;
   reload(): void;
@@ -624,6 +626,7 @@ export type NavigationReason =
   | "domcontentloaded"
   | "networkidle"
   | "quiet"
+  | "fragment"
   | "timeout"
   | "aborted"
   | "step-cap"

@@ -42,6 +42,7 @@ export type {
   RawContext,
   RawContextConstructor,
   RawEngine,
+  RawGotoOutcome,
   RawHistoryHandling,
   RawInputEvent,
   RawKeyEvent,

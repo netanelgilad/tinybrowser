@@ -20,6 +20,7 @@ import type {
   PromptOutcome,
   RawContext,
   RawEngine,
+  RawGotoOutcome,
   RawInputEvent,
   RawOpenedTab,
   RawScreenshotRequest,
@@ -174,7 +175,7 @@ export class MockTab implements RawTab {
     this.#historyIndex = 0;
   }
 
-  goto(url: string): void {
+  goto(url: string): RawGotoOutcome {
     if (this.#events.length > 0) this.state.gotoSawPendingEvents = true;
     this.#url = url;
     this.#text = this.state.scenario.htmlText ?? "mock document";
@@ -187,9 +188,10 @@ export class MockTab implements RawTab {
 
     if (this.state.scenario.navigationError !== undefined) {
       this.#navigationErrorPending = this.state.scenario.navigationError;
-      return;
+      return "cross-document";
     }
     if (this.state.scenario.network === true) this.#startFetch();
+    return "cross-document";
   }
 
   back(): boolean {
