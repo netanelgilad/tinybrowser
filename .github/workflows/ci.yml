@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       harness-chunks:
-        description: In-process chunk jobs; each runs 4 shards on 4 vCPUs.
+        description: In-process chunk jobs; each runs 8 shards on 3 harness processes.
         type: string
-        default: "4"
+        default: "5"
       webdriver-chunks:
         description: WebDriver chunk jobs; harness + webdriver must total <= 20.
         type: string
@@ -37,9 +37,9 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_WPT_DEBUG: "line-tables-only"
   OPENSSL_NO_VENDOR: "1"
-  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '4' }}
+  WPT_HARNESS_CHUNKS: ${{ inputs.harness-chunks || '5' }}
   WPT_WEBDRIVER_CHUNKS: ${{ inputs.webdriver-chunks || '4' }}
-  WPT_SHARDS_PER_CHUNK: "4"
+  WPT_SHARDS_PER_CHUNK: "8"
   WPT_TEST_TYPES: ${{ inputs.test-types || 'testharness crashtest reftest wdspec' }}
   WPT_EXCLUDE: ${{ inputs.exclude || 'worker' }}
 
@@ -437,6 +437,7 @@ jobs:
           python3 tools/wpt/cli.py run in-process / \
             --fast-binary "$PWD/wpt-harness" \
             --jobs 1 \
+            --workers 3 \
             --shards "$(( WPT_HARNESS_CHUNKS * WPT_SHARDS_PER_CHUNK ))" \
             --shard "$first-$last" \
             --report "$REPORT" 2>&1 | tee "$RAW"

@@ -25,6 +25,7 @@ import json
 import statistics
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -96,20 +97,45 @@ def overlapping(paths: list[str]) -> tuple[str, str] | None:
     return None
 
 
+def normalize_roots(roots: Iterable[str]) -> list[str]:
+    """The path roots a selection came from, shallowest first, without nesting.
+
+    A test selected by `PATH /a/b` is also under `/a`, but a shard path may not
+    be `//a`: listing `/a` would select tests the caller never asked for. The
+    plan therefore cuts only below a requested root, and a root inside another
+    is dropped because the shallower one already covers it.
+    """
+    keys = {timing_key(root) for root in roots}
+    if not keys or "" in keys:
+        return [""]
+    ordered = sorted(keys, key=lambda root: (root.count("/"), root))
+    kept: list[str] = []
+    for root in ordered:
+        if any(root == other or root.startswith(other + "/") for other in kept):
+            continue
+        kept.append(root)
+    return kept
+
+
 def shard_paths(
-    tests: list[str], shards: int, weights: dict[str, float], default: float
+    tests: list[str],
+    shards: int,
+    weights: dict[str, float],
+    default: float,
+    roots: Iterable[str] = ("/",),
 ) -> list[Shard]:
     """Splits `tests` into `shards` near-equal-duration path lists.
 
     Every test belongs to exactly one shard. A shard entry is a directory URL
     that selects its whole subtree of the listing, or an exact test URL when
-    its directory is cut.
+    its directory is cut. No entry reaches above a root the tests came from.
     """
     if shards < 1:
         raise ValueError("shards must be at least 1")
     ordered = sorted({timing_key(test) for test in tests})
     if not ordered:
         return [Shard() for _ in range(shards)]
+    accepted = normalize_roots(roots)
     weight_of = {test: weights.get(test, default) for test in ordered}
     node_weight: dict[tuple[str, ...], float] = defaultdict(float)
     children: dict[tuple[str, ...], set[tuple[str, ...]]] = defaultdict(set)
@@ -126,16 +152,26 @@ def shard_paths(
     target = sum(weight_of.values()) / shards
     leaves: list[tuple[str, float]] = []
 
+    def inside(path: str) -> bool:
+        return any(
+            root == "" or path == root or path.startswith(root + "/")
+            for root in accepted
+        )
+
     def cut(node: tuple[str, ...]) -> None:
         weight = node_weight[node]
-        if weight <= target:
-            leaves.append((f"/{'/'.join(node)}", weight))
+        path = "/".join(node)
+        if inside(path) and weight <= target:
+            leaves.append((f"/{path}", weight))
             return
         if len(children[node]) + len(direct[node]) <= 1:
             if children[node]:
                 cut(next(iter(children[node])))
+            elif inside(path):
+                leaves.append((f"/{path}", weight))
             else:
-                leaves.append((f"/{'/'.join(node)}", weight))
+                for test in direct[node]:
+                    leaves.append((f"/{test}", weight_of[test]))
             return
         for child in sorted(children[node]):
             cut(child)

@@ -155,9 +155,9 @@ One process does not run a whole chunk. The engine keeps ~5 MB per file alive
 windows of 600 files and starts a fresh harness process for each. The journal
 carries the verdicts across windows, so a window boundary re-runs nothing and
 loses nothing. The window is a memory bound, not a result cache. Every file
-still runs exactly once per invocation. A sharded run divides that window by
-the number of shards a job runs at once, so four harness processes still stay
-inside one runner's memory.
+still runs exactly once per invocation. A sharded run keeps the same window
+because each of its harness processes journals, and a journal keeps one file in
+flight whatever `--jobs` says.
 
 Known gap: an async listener that leaves a host object borrowed makes rquickjs
 panic with `AlreadyBorrowed` in `Class::borrow_mut`. rquickjs converts that
@@ -168,11 +168,20 @@ It is an engine re-entrancy bug to fix, not a harness one.
 
 CI has a fixed runner budget, so each job keeps all of its CPUs busy instead
 of owning one chunk. `--shards N` splits a lane's selection into N path sets
-of similar modelled wall time; `--shard FIRST-LAST` runs the named ones. The
-in-process lane runs them in parallel threads inside one cli process, each with
-its own harness process, journal, and report, then merges the reports with
-`wpt-report merge`. The WebDriver lane runs one shard per job by writing an
-`--include-file` for wptrunner.
+of similar modelled wall time; `--shard FIRST-LAST` runs the named ones. A job
+owns eight shards and hands them to a pool of three harness processes, each with
+its own journal and report; a process takes the next shard when it finishes, so
+a shard that runs long costs one tail rather than the job's wall time. The cli
+then merges the job's reports with `wpt-report merge`. The WebDriver lane runs
+one shard per job by writing an `--include-file` for wptrunner, which already
+work-steals inside `--processes`.
+
+Three processes is the measured budget of a four-vCPU runner. A pinned-CPU
+slice of 73 files capped 7 of them at four processes against 5 alone, and summed
+per-test time rose 26% (69.9 s against 55.4 s); three processes capped 5, the
+same as one, and cost 5% (58.4 s). The fourth CPU stays with the wptserve
+sidecar, so a file never runs beside the server on a core it needs. Eight
+shards per job keeps the pool fed at a granularity of about a sixth of the job.
 
 The weights come from `tools/wpt/timing.json.gz`, a checked-in table built from
 one scored run by `cli.py timings --in-process REPORT... --webdriver REPORT...`.
