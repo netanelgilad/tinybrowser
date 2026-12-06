@@ -52,19 +52,18 @@ yet. On this machine the 53,640 test262 files take ~27 s wall across 12 jobs
 ## In-process lane
 
 `run in-process` is the testharness, crashtest, and reftest lane. Each file
-mounts in the real renderer engine in the harness process, with no WebDriver and
-no renderer child. It is not the full browser. The harness supplies its own
-filesystem host, so policy that lives in `crates/browser` is absent here: SRI,
-ORB, CSP redirect checks, cookies, and `window.open`. Those directories run in
-the WebDriver lane instead, and `cli.py` excludes them from this lane unless the
-requested path names one explicitly (`run in-process fetch/orb/`).
+runs through the real `crates/browser` in the harness process, with an embedded
+renderer carrier and no WebDriver or renderer child. Navigation goes through
+the browser's fetch pipeline, so cookies, CSP, SRI, ORB, redirects, history,
+popups, storage events, and BroadcastChannel are the shipped implementations.
+`tools/wpt-harness/src/services.rs` only answers transport requests from the
+checkout.
 
-The rest of the suite pays for that only where browser policy is exercised.
 Requests are served from the checkout. The only replaced resource is
-`/resources/testharnessreport.js`, a small reporter the host polls. It also
+`/resources/testharnessreport.js`, a small reporter the harness polls. It also
 drops a repeated remote result. A child frame's messages can reach the parent
 both live and through testharness's `getmessages` replay, and a second result
-would break its pending count. An injected manual clock (`net::Clock`)
+would break its pending count. An injected manual clock (`net::ManualClock`)
 jumps over timer waits, so a hung file costs its harness budget instead of a
 browser round trip. Budgets match the WebDriver lane's: 5 s, or 7 s for
 `<meta name=timeout content=long>`. Both lanes read the policy in

@@ -103,43 +103,6 @@ TIMEOUT_STATUSES = ("TIMEOUT", "EXTERNAL-TIMEOUT")
 UNMEASURED_STATUSES = HARD_STATUSES + ("EXTERNAL-TIMEOUT",)
 MAX_LISTED = 40
 
-# https://github.com/tinybrowser-dev/tinybrowser/issues/241 — the in-process host lacks SRI/ORB/CSP/cookies/window.open; those directories run in WebDriver until the browser host lands
-BROWSER_POLICY_PREFIXES = (
-    "fetch/http-cache",
-    "fetch/orb",
-    "html/browsers/history",
-    "html/browsers/the-window-object",
-    "html/browsers/windows",
-    "subresource-integrity",
-    "webmessaging/broadcastchannel",
-)
-
-
-def browser_policy_path(url: str) -> bool:
-    path = url.split("?", 1)[0].lstrip("/")
-    return any(
-        path == prefix or path.startswith(prefix + "/")
-        for prefix in BROWSER_POLICY_PREFIXES
-    )
-
-
-def in_process_excludes(paths: list[str]) -> list[str]:
-    """Policy directories the in-process lane must leave to WebDriver.
-
-    A path that names the policy directory itself (or a child) is an explicit
-    request and keeps it; `fetch/` or `/` does not, because those also collect
-    files the in-process lane is meant to run.
-    """
-    requested = [path.split("?", 1)[0].strip("/") for path in paths]
-    return [
-        prefix
-        for prefix in BROWSER_POLICY_PREFIXES
-        if not any(
-            name == prefix or name.startswith(prefix + "/") for name in requested
-        )
-    ]
-
-
 HARNESS_VALUE_FLAGS = {
     "--wpt-root",
     "--jobs",
@@ -827,9 +790,6 @@ def patch_wpt(wpt_root: Path, lane: str | None = None) -> None:
                             selected.add(test)
                             continue
                         url = test.url.split("?", 1)[0]
-                        if browser_policy_path(url):
-                            selected.add(test)
-                            continue
                         if url.endswith((".any.html", ".window.html")):
                             continue
                         if os.path.isfile(os.path.join(str(wpt_root), url.lstrip("/"))):
@@ -1291,8 +1251,6 @@ def in_process_main(options: Options, argv: list[str]) -> int:
             "--sidecar",
             sidecar.address,
         ]
-        for prefix in in_process_excludes(harness_paths(argv)):
-            policy.extend(["--exclude", prefix])
         with tempfile.TemporaryDirectory(prefix="wpt-harness-journal-") as scratch:
             journal = Path(scratch) / "journal.jsonl"
             return run_harness_windows(binary, wpt, policy, argv, journal)
@@ -2239,12 +2197,6 @@ def _selftest() -> None:
         and not score
         and not dry
     )
-    assert browser_policy_path("/fetch/orb/x.html")
-    assert browser_policy_path("/html/browsers/windows/opener.html")
-    assert not browser_policy_path("/fetch/api/x.html")
-    assert in_process_excludes(["/"]) == list(BROWSER_POLICY_PREFIXES)
-    assert "fetch/orb" not in in_process_excludes(["fetch/orb/x.html"])
-    assert "fetch/http-cache" in in_process_excludes(["fetch/orb"])
     assert harness_paths(
         ["fetch/orb/", "--report", "out.json", "--jobs", "2", "--exclude", "worker"]
     ) == ["fetch/orb/"]
@@ -2889,27 +2841,22 @@ TOP_HELP = """tinybrowser WPT harness: run | score | rerun | merge | corpus | pu
 
 Lanes — `run <lane>`, required, one executor each:
   run in-process PATH... [--jobs N] [--report FILE] [--baseline FILE]
-    Mount testharness, crashtest, and reftest files in the engine process,
-    with a paused clock. No WebDriver or renderer child. `.py` handler routes
-    are forwarded to a wptserve sidecar this command starts; reftests compare
-    rendered pixels. Testdriver files are never selected: `run webdriver`
-    owns exactly the files this lane cannot run.
+    Drive testharness, crashtest, and reftest files through the real browser
+    with an embedded renderer and a paused clock. No WebDriver or renderer
+    child. `.py` handler routes are forwarded to a wptserve sidecar this
+    command starts; reftests compare rendered pixels. Testdriver files are
+    never selected: `run webdriver` owns exactly the files this lane cannot
+    run.
     --total-chunks N --this-chunk K splits by source directory.
     A file that aborts the engine is one ERROR or TIMEOUT: the runner journals
     each file and this command restarts it until the selection is complete.
     The journal keeps one file in flight, so --jobs is accepted but ignored.
-    Directories that exercise browser-side policy (SRI, ORB, CSP redirects,
-    cookies, window.open) are left to `run webdriver`; name one explicitly to
-    run it here anyway.
   run webdriver PATH... [--score] [--dry-run] [--testdriver-only | --exclude-in-process] [-- upstream-flags...]
     Drive the real browser through upstream wptrunner and WebDriver. Upstream
     flags follow `--` (or start implicitly at the first `-flag`). --score runs
     then prints the per-directory table. --testdriver-only keeps only files
     that drive a WebDriver session; --exclude-in-process keeps what
-    `run in-process` cannot run, so the two lanes partition the suite. That
-    includes the browser-policy directories (#241): the in-process lane has no
-    browser host, so SRI, ORB, CSP redirects, cookies, and window.open are
-    scored only here.
+    `run in-process` cannot run, so the two lanes partition the suite.
     --dry-run prints the wpt invocation without building or running.
   run test262 [FILTER...] [--jobs N] [--report FILE] [--baseline FILE]
     Run the ECMAScript suite natively in QuickJS, without HTML, testharness.js,
