@@ -94,6 +94,7 @@ impl RegisteredFonts {
 
 struct ManagerInner {
     identity: net::ValidIdentity,
+    clock: net::Clock,
     sessions: Arc<SessionStorage>,
     browser: crate::browser::BrowserHandle,
     tabs: TabRegistry,
@@ -132,12 +133,14 @@ impl RendererProcessManager {
         browser: crate::browser::BrowserHandle,
         tabs: TabRegistry,
         identity: net::ValidIdentity,
+        clock: net::Clock,
         carrier: Arc<dyn RendererCarrier>,
     ) -> Self {
         let (releases, release_rx) = mpsc::unbounded_channel();
         let (spare_gen, _spare_gen_rx) = watch::channel(0);
         let inner = Arc::new(ManagerInner {
             identity,
+            clock,
             sessions,
             browser,
             tabs,
@@ -517,6 +520,7 @@ async fn spawn_slot(
             bound,
             RendererServices {
                 identity: inner.identity.clone(),
+                clock: inner.clock.clone(),
                 sessions: Arc::clone(&inner.sessions),
                 browser: inner.browser.clone(),
                 registry: Arc::clone(&inner.registry),

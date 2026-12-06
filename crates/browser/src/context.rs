@@ -431,6 +431,11 @@ impl BrowserContext {
         Arc::clone(&self.sessions)
     }
 
+    #[must_use]
+    pub(crate) fn clock(&self) -> net::Clock {
+        self.base_network.clock.clone()
+    }
+
     pub(crate) fn create_tab(&self, tab: TabId) {
         self.sessions.create(tab);
     }

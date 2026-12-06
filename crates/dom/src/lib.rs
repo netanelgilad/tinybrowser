@@ -34,6 +34,14 @@ pub struct DocumentLoadState {
     pub url: String,
 }
 
+// https://html.spec.whatwg.org/multipage/webappapis.html#event-loops
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleState {
+    pub pending_dials: bool,
+    pub active_workers: bool,
+    pub next_task_nanos: Option<u64>,
+}
+
 pub struct Parsed {
     pub id: u32,
     pub document: BlitzDocument,

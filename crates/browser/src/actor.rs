@@ -248,6 +248,9 @@ enum Command {
         frame: FrameId,
         reply: ReplySender<(f32, f32)>,
     },
+    ScheduleState {
+        reply: ReplySender<renderer::ScheduleState>,
+    },
     Dom {
         frame: FrameId,
         request: renderer::DomRequest,
@@ -534,6 +537,11 @@ impl TabHandle {
     pub async fn content_size_in(&self, frame: FrameId) -> Result<(f32, f32), TabError> {
         self.ask(|reply| Command::ContentSize { frame, reply })
             .await
+    }
+
+    // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+    pub async fn schedule_state(&self) -> Result<renderer::ScheduleState, TabError> {
+        self.ask(|reply| Command::ScheduleState { reply }).await
     }
 
     #[must_use]
@@ -2602,6 +2610,7 @@ impl Command {
             Command::Identity { reply } => reply.is_closed(),
             Command::Viewport { reply } => reply.is_closed(),
             Command::ContentSize { reply, .. } => reply.is_closed(),
+            Command::ScheduleState { reply } => reply.is_closed(),
             Command::Dom { reply, .. } => reply.is_closed(),
             Command::Screenshot { reply, .. } => reply.is_closed(),
             Command::Render { reply, .. } => reply.is_closed(),
@@ -2667,6 +2676,9 @@ impl Command {
             Command::Viewport { reply } => answer(reply, Ok(tab.viewport)),
             Command::ContentSize { frame, reply } => {
                 serve_content_size(tab, frame, reply).await;
+            }
+            Command::ScheduleState { reply } => {
+                serve_schedule_state(tab, reply).await;
             }
             Command::Dom {
                 frame,
@@ -2969,6 +2981,15 @@ async fn serve_document_generation(tab: &mut Tab, frame: FrameId, reply: ReplySe
     );
 }
 
+async fn serve_schedule_state(tab: &mut Tab, reply: ReplySender<renderer::ScheduleState>) {
+    answer(
+        reply,
+        tab.renderer_request(RendererCommand::ScheduleState)
+            .await
+            .and_then(reply_schedule_state),
+    );
+}
+
 async fn serve_dom(
     tab: &mut Tab,
     frame: FrameId,
@@ -3178,6 +3199,7 @@ fn reply_unit(reply: Reply) -> Result<(), TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3192,6 +3214,7 @@ fn reply_value(reply: Reply) -> Result<RemoteValue, TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3206,6 +3229,7 @@ fn reply_text(reply: Reply) -> Result<String, TabError> {
         | Reply::Generation(_)
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3220,6 +3244,7 @@ fn reply_generation(reply: Reply) -> Result<u64, TabError> {
         | Reply::Rgba { .. }
         | Reply::ContentSize(_)
         | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
 }
@@ -3233,6 +3258,22 @@ fn reply_content_size(reply: Reply) -> Result<(f32, f32), TabError> {
         | Reply::Screenshot { .. }
         | Reply::Rgba { .. }
         | Reply::Generation(_)
+        | Reply::DocumentState(_)
+        | Reply::ScheduleState(_)
+        | Reply::Dom(_) => Err(TabError::ActorStopped),
+    }
+}
+
+fn reply_schedule_state(reply: Reply) -> Result<renderer::ScheduleState, TabError> {
+    match reply {
+        Reply::ScheduleState(result) => result,
+        Reply::Unit(_)
+        | Reply::Value(_)
+        | Reply::Text(_)
+        | Reply::Screenshot { .. }
+        | Reply::Rgba { .. }
+        | Reply::Generation(_)
+        | Reply::ContentSize(_)
         | Reply::DocumentState(_)
         | Reply::Dom(_) => Err(TabError::ActorStopped),
     }
@@ -3248,7 +3289,8 @@ fn reply_dom(reply: Reply) -> Result<renderer::DomReply, TabError> {
         | Reply::Rgba { .. }
         | Reply::Generation(_)
         | Reply::ContentSize(_)
-        | Reply::DocumentState(_) => Err(TabError::ActorStopped),
+        | Reply::DocumentState(_)
+        | Reply::ScheduleState(_) => Err(TabError::ActorStopped),
     }
 }
 

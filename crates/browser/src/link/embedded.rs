@@ -150,6 +150,10 @@ impl HostClient for EmbeddedClient {
         self.inner.services.call(assignment, call)
     }
 
+    fn clock(&self) -> net::Clock {
+        self.inner.services.clock()
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -402,6 +406,10 @@ mod tests {
             _call: ServiceCall,
         ) -> Option<ServiceReply> {
             None
+        }
+
+        fn clock(&self) -> net::Clock {
+            net::Clock::default()
         }
     }
 

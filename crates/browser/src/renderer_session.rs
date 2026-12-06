@@ -36,6 +36,11 @@ pub(crate) struct Pump {
 pub(crate) trait HostClient: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
 
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    fn clock(&self) -> net::Clock {
+        net::Clock::default()
+    }
+
     fn start_dial(
         &self,
         assignment: RendererAssignmentId,
@@ -68,6 +73,9 @@ pub(crate) trait HostClient: Send + Sync + 'static {
 
 pub(crate) trait SyncServiceHost: Send + Sync + 'static {
     fn call(&self, assignment: RendererAssignmentId, call: ServiceCall) -> Option<ServiceReply>;
+
+    // https://w3c.github.io/hr-time/#dfn-monotonic-clock
+    fn clock(&self) -> net::Clock;
 }
 
 pub(crate) struct HostServices {
@@ -86,6 +94,10 @@ impl HostServices {
 }
 
 impl NetworkHost for HostServices {
+    fn clock(&self) -> net::Clock {
+        self.client.clock()
+    }
+
     fn start_dial(&self, request: DialRequest, completion: DialCompletion) -> DialCancellation {
         self.client.start_dial(self.assignment, request, completion)
     }
@@ -699,6 +711,9 @@ impl Session {
                 Command::DocumentState { .. } => {
                     Reply::DocumentState(Err(stream_error("unknown assignment")))
                 }
+                Command::ScheduleState => {
+                    Reply::ScheduleState(Err(stream_error("unknown assignment")))
+                }
                 Command::AddInitScript { .. }
                 | Command::AddBinding { .. }
                 | Command::RemoveInitScript { .. }
@@ -1043,6 +1058,9 @@ fn handle_command(engine: &mut Engine, command: Command) -> Handled {
         }
         Command::DocumentState { frame } => {
             Handled::Reply(Reply::DocumentState(engine.document_state(frame)))
+        }
+        Command::ScheduleState => {
+            Handled::Reply(Reply::ScheduleState(Ok(engine.schedule_state())))
         }
         Command::Dom { frame, request } => {
             Handled::Reply(Reply::Dom(engine.dom(frame, &request).map(Box::new)))

@@ -1149,6 +1149,30 @@ impl Engine {
         Ok(self.frame_mut(frame)?.content_size())
     }
 
+    #[must_use]
+    pub fn schedule_state(&self) -> crate::ScheduleState {
+        let pending_dials = self.has_pending_dials();
+        let active_workers = self.has_active_workers();
+        // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+        let next_task_nanos = if self.has_ready_work() {
+            Some(0)
+        } else {
+            self.next_deadline().map(|deadline| {
+                u64::try_from(
+                    deadline
+                        .saturating_duration_since(self.runtime.now())
+                        .as_nanos(),
+                )
+                .unwrap_or(u64::MAX)
+            })
+        };
+        crate::ScheduleState {
+            pending_dials,
+            active_workers,
+            next_task_nanos,
+        }
+    }
+
     pub fn document_state(&self, frame: FrameId) -> Result<crate::DocumentLoadState, TabError> {
         let document = self
             .frames

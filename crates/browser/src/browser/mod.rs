@@ -211,6 +211,7 @@ impl Browser {
             handle.clone(),
             tabs.clone(),
             (*identity).clone(),
+            context.clock(),
             carrier,
         ));
         let _ = renderers_slot.set(Arc::clone(&renderers));
