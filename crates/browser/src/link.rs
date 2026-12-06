@@ -1050,23 +1050,30 @@ fn sync_window_open(
     }
 }
 
+#[cfg(target_family = "wasm")]
 fn sync_dial_read(
     authority: &Assignment,
     assignment: RendererAssignmentId,
     id: renderer::StreamId,
 ) -> ServiceReply {
-    #[cfg(target_family = "wasm")]
-    {
-        let result = rt::local::block_on(authority.network.read_stream(assignment, id))
-            .unwrap_or(Err(renderer::DialFailure::Connect))
-            .map(|chunk| chunk.map(BodyChunk::new));
-        ServiceReply::StreamChunk(result)
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let _ = (authority, assignment, id);
-        ServiceReply::StreamChunk(Err(renderer::DialFailure::Connect))
-    }
+    let result = rt::local::block_on(authority.network.read_stream(assignment, id))
+        .unwrap_or(Err(renderer::DialFailure::Connect))
+        .map(|chunk| chunk.map(BodyChunk::new));
+    ServiceReply::StreamChunk(result)
+}
+
+// https://fetch.spec.whatwg.org/#concept-stream
+#[cfg(not(target_family = "wasm"))]
+fn sync_dial_read(
+    authority: &Assignment,
+    assignment: RendererAssignmentId,
+    id: renderer::StreamId,
+) -> ServiceReply {
+    // An embedded renderer asks for the body on its own thread while the
+    // browser runtime keeps the stream producer running on another.
+    let result = pollster::block_on(authority.network.read_stream(assignment, id))
+        .map(|chunk| chunk.map(BodyChunk::new));
+    ServiceReply::StreamChunk(result)
 }
 
 impl WindowRouter<'_> {

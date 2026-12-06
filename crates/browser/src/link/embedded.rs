@@ -82,6 +82,12 @@ impl RendererCarrier for EmbeddedCarrier {
             let (broken, broken_rx) = watch::channel(false);
             let (services, services_rx) = tokio::sync::oneshot::channel();
             let stop = Arc::new(Stop::new());
+            // https://html.spec.whatwg.org/multipage/webappapis.html#event-loop-processing-model
+            // A renderer reads a response body synchronously. On wasm the
+            // component pumps one executor, so the renderer shares the
+            // browser's thread; native gives each renderer its own thread and
+            // runtime so the browser keeps streaming while the renderer waits.
+            #[cfg(target_family = "wasm")]
             let task = rt::spawn_local(drive(
                 to_renderer_rx,
                 from_renderer_tx,
@@ -92,6 +98,38 @@ impl RendererCarrier for EmbeddedCarrier {
                 broken,
                 turn_budget,
             ));
+            #[cfg(not(target_family = "wasm"))]
+            let task = {
+                let (exited, exit) = tokio::sync::oneshot::channel();
+                std::thread::Builder::new()
+                    .name("tinybrowser-renderer".to_owned())
+                    .spawn(move || {
+                        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        else {
+                            let _ = broken.send(true);
+                            let _ = exited.send(());
+                            return;
+                        };
+                        let local = tokio::task::LocalSet::new();
+                        runtime.block_on(local.run_until(drive(
+                            to_renderer_rx,
+                            from_renderer_tx,
+                            services_rx,
+                            stop,
+                            Arc::new(Notify::new()),
+                            kill,
+                            broken,
+                            turn_budget,
+                        )));
+                        let _ = exited.send(());
+                    })
+                    .map_err(io::Error::other)?;
+                rt::spawn(async move {
+                    let _ = exit.await;
+                })
+            };
             Ok(RendererLink {
                 to_renderer,
                 from_renderer,
