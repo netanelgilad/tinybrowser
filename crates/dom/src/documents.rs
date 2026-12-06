@@ -22,8 +22,6 @@ pub struct SideTables {
     pub tree_generation: u64,
     pub added_roots: Vec<blitz_traits::node_id::NodeId>,
     pub removed_roots: Vec<blitz_traits::node_id::NodeId>,
-    // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
-    pub tracked_containers: HashSet<blitz_traits::node_id::NodeId>,
     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
     pub tracked_images: HashSet<blitz_traits::node_id::NodeId>,
     pub tree_roots_initialized: bool,
@@ -201,7 +199,6 @@ impl BlitzDocument {
         self.side.tree_roots_initialized = false;
         self.side.added_roots.clear();
         self.side.removed_roots.clear();
-        self.side.tracked_containers.clear();
         self.side.tracked_images.clear();
     }
 

@@ -1150,7 +1150,7 @@ impl Document {
     }
 
     pub(crate) fn take_removed_containers(&mut self) -> Vec<crate::dom::tree::NodeId> {
-        let (connected, disconnected_images) = {
+        let disconnected_images = {
             let world = self.world.borrow();
             let Some(mut parsed) = world.main_document_mut() else {
                 return Vec::new();
@@ -1164,7 +1164,6 @@ impl Document {
             for root in &removed {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
-                    side.tracked_containers.remove(&node);
                     side.tracked_images.remove(&node);
                     if let Some(tree) = base.get_node(node) {
                         stack.extend(tree.children.iter().copied());
@@ -1174,9 +1173,6 @@ impl Document {
             for root in &added {
                 let mut stack = vec![root.node];
                 while let Some(node) = stack.pop() {
-                    if crate::dom::tree::is_child_navigable_container(base, node) {
-                        side.tracked_containers.insert(node);
-                    }
                     // https://html.spec.whatwg.org/multipage/images.html#update-the-image-data
                     if crate::dom::tree::is_html_element(base, node, "img") {
                         side.tracked_images.insert(node);
@@ -1186,19 +1182,8 @@ impl Document {
                     }
                 }
             }
-            // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#dom-iframe-contentdocument
-            side.tracked_containers
-                .retain(|node| crate::dom::tree::is_connected(base, *node));
             side.tracked_images
                 .retain(|node| crate::dom::tree::is_connected(base, *node));
-            let connected: std::collections::HashSet<crate::dom::tree::NodeId> = side
-                .tracked_containers
-                .iter()
-                .map(|node| crate::dom::tree::NodeId {
-                    document,
-                    node: *node,
-                })
-                .collect();
             let images: std::collections::HashSet<crate::dom::tree::NodeId> = side
                 .tracked_images
                 .iter()
@@ -1208,27 +1193,33 @@ impl Document {
                 })
                 .collect();
             let previous = std::mem::replace(&mut self.connected_images, images);
-            let disconnected: std::collections::HashSet<crate::dom::tree::NodeId> = previous
+            previous
                 .into_iter()
                 .filter(|element| !self.connected_images.contains(element))
-                .collect();
-            (connected, disconnected)
+                .collect::<std::collections::HashSet<_>>()
         };
         for element in disconnected_images {
             self.disconnect_image(element);
         }
-        let shared = self.shared.lock();
-        let known: std::collections::HashSet<crate::dom::tree::NodeId> = shared
-            .tree
-            .children(self.frame)
-            .iter()
-            .filter_map(|child| shared.tree.container(*child))
-            .collect();
-        drop(shared);
+        let known: Vec<crate::dom::tree::NodeId> = {
+            let shared = self.shared.lock();
+            shared
+                .tree
+                .children(self.frame)
+                .iter()
+                .filter_map(|child| shared.tree.container(*child))
+                .collect()
+        };
+        let world = self.world.borrow();
+        let Some(parsed) = world.main_document() else {
+            return Vec::new();
+        };
+        let base = &parsed.document.base;
+        // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#the-iframe-element
+        // A nested browsing context outlives nothing: the frame stays while its container is in the document.
         known
-            .iter()
-            .filter(|container| !connected.contains(container))
-            .copied()
+            .into_iter()
+            .filter(|container| !crate::dom::tree::is_connected(base, container.node))
             .collect()
     }
 
