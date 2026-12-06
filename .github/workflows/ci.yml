@@ -30,7 +30,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && '-label' || '' }}
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && format('-label-{0}', github.event.label.name) || '' }}
   cancel-in-progress: true
 
 env:
@@ -756,6 +756,9 @@ jobs:
           if diff.get("sha") != sha:
               print(f"regressions.json is from {diff.get('sha')}, not {sha}; skipping")
               raise SystemExit(0)
+          if not diff.get("comparable"):
+              print(f"{sha} ran WPT {diff.get('wpt_revision')}, not comparable with {diff.get('previous_sha')}; skipping")
+              raise SystemExit(0)
           regressions = diff.get("regressions") or []
           timeouts = diff.get("new_timeouts") or []
           if not regressions and not timeouts:
@@ -801,9 +804,7 @@ jobs:
             exit 0
           fi
           label="wpt-regression"
-          if ! gh label view "$label" --repo "$REPO" >/dev/null 2>&1; then
-            gh label create "$label" --repo "$REPO" --color b60205 --description "WPT regressions found on main"
-          fi
+          gh label create "$label" --repo "$REPO" --force --color b60205 --description "WPT regressions found on main"
           number="$(gh issue list --repo "$REPO" --label "$label" --state open --limit 1 --json number --jq '.[0].number // empty')"
           if [[ -n "$number" ]]; then
             gh issue comment "$number" --repo "$REPO" --body-file issue.md
