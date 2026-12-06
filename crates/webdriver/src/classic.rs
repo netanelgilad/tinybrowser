@@ -2800,21 +2800,17 @@ async fn delete_named_cookie(
     }
 }
 
-// https://w3c.github.io/webdriver/#delete-all-cookies
+// https://w3c.github.io/webdriver/#delete-all-cookies — Chromium and Firefox delete every cookie in the browsing context, and WPT's cookie cleanup relies on that
 async fn delete_cookies(sessions: &Mutex<Sessions>, session: &str) -> (u16, Value) {
     let snapshot = match snapshot_checking_alert(sessions, session).await {
         Ok(snapshot) => snapshot,
         Err(reply) => return reply,
     };
-    let url = match context_url(&snapshot).await {
-        Ok(url) => url,
-        Err(reply) => return reply,
-    };
     match snapshot
         .browser
-        .delete_cookies_for_url_in(snapshot.tab.user_context(), &url, None)
+        .clear_cookies_in(snapshot.tab.user_context())
     {
-        Ok(_) => ok(Value::Null),
+        Ok(()) => ok(Value::Null),
         Err(err) => error(500, "unknown error", &err.to_string()),
     }
 }

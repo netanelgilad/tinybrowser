@@ -878,6 +878,42 @@ fn cookie_roundtrip() {
     assert_eq!(remaining["value"], json!([]));
 }
 
+// https://w3c.github.io/webdriver/#delete-all-cookies — Chromium and Firefox clear cookies the active document's path does not match
+#[test]
+fn delete_all_cookies_clears_a_cookie_at_another_path() {
+    let page = ok(
+        "text/html; charset=utf-8",
+        b"<!doctype html><title>cookies</title>",
+    );
+    let server = TestServer::start(vec![("/one/", page.clone()), ("/two/", page)], None);
+    let port = server.address().port();
+    let (addr, _fixture) = start(Vec::new());
+    let id = create_session(&addr);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{port}/one/"));
+
+    let added = request(
+        &addr,
+        "POST",
+        &format!("/session/{id}/cookie"),
+        Some(r#"{"cookie":{"name":"p","value":"1","path":"/two"}}"#),
+    );
+    assert_eq!(added["value"], Value::Null, "{added}");
+    navigate(&addr, &id, &format!("http://127.0.0.1:{port}/two/"));
+    let at_path = request(&addr, "GET", &format!("/session/{id}/cookie"), None);
+    assert_eq!(
+        at_path["value"].as_array().map(Vec::len),
+        Some(1),
+        "control: the cookie is visible at its own path: {at_path}"
+    );
+
+    navigate(&addr, &id, &format!("http://127.0.0.1:{port}/one/"));
+    let cleared = request(&addr, "DELETE", &format!("/session/{id}/cookie"), None);
+    assert_eq!(cleared["value"], Value::Null);
+    navigate(&addr, &id, &format!("http://127.0.0.1:{port}/two/"));
+    let remaining = request(&addr, "GET", &format!("/session/{id}/cookie"), None);
+    assert_eq!(remaining["value"], json!([]), "{remaining}");
+}
+
 #[test]
 fn window_rect_roundtrip() {
     let (addr, _fixture) = start(Vec::new());
