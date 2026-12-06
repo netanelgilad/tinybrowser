@@ -97,6 +97,57 @@ impl std::fmt::Debug for Clock {
     }
 }
 
+// https://w3c.github.io/hr-time/#dfn-monotonic-clock
+pub struct ManualClock {
+    wall_base: SystemTime,
+    monotonic_base: Instant,
+    offset_nanos: std::sync::atomic::AtomicU64,
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualClock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            wall_base: SystemTime::now(),
+            monotonic_base: Instant::now(),
+            offset_nanos: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn advance(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        self.offset_nanos
+            .fetch_add(nanos, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn elapsed(&self) -> Duration {
+        // Between virtual jumps the clock advances with real time, so
+        // performance.now and Date keep moving while a turn executes.
+        self.monotonic_base.elapsed()
+            + Duration::from_nanos(self.offset_nanos.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl ClockSource for ManualClock {
+    fn wall(&self) -> SystemTime {
+        self.wall_base + self.elapsed()
+    }
+
+    fn monotonic(&self) -> Instant {
+        self.monotonic_base + self.elapsed()
+    }
+
+    fn is_manual(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentOptions {
     pub identity: crate::ValidIdentity,
@@ -2353,6 +2404,39 @@ mod transport_port_tests {
             seen.iter()
                 .any(|(name, value)| name == "x-test-header" && value == "tinybrowser"),
             "expected x-test-header in {seen:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod manual_clock_tests {
+    use std::time::Duration;
+
+    use super::{ClockSource as _, ManualClock};
+
+    #[test]
+    fn real_time_moves_the_clock_between_virtual_jumps() {
+        let clock = ManualClock::new();
+        let monotonic_start = clock.monotonic();
+        let wall_start = clock.wall();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start)
+                >= Duration::from_millis(4),
+            "real time advances the monotonic reading between timer jumps"
+        );
+        assert!(
+            clock
+                .wall()
+                .duration_since(wall_start)
+                .is_ok_and(|elapsed| elapsed >= Duration::from_millis(4)),
+            "real time advances the wall reading between timer jumps"
+        );
+        clock.advance(Duration::from_secs(2));
+        assert!(
+            clock.monotonic().saturating_duration_since(monotonic_start)
+                >= Duration::from_secs(2),
+            "a virtual jump adds to the real elapsed time"
         );
     }
 }
