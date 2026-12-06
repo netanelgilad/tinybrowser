@@ -400,7 +400,16 @@ impl net::Transport for FrameTransport {
                     let Some(sidecar) = self.sidecar else {
                         return Err(connect("wptserve is not running"));
                     };
-                    return sidecar.exchange(&request);
+                    let served = sidecar.exchange(request).await?;
+                    let body = http_body_util::Full::new(served.body)
+                        .map_err(|infallible| match infallible {})
+                        .boxed_unsync();
+                    return Ok(WireResponse {
+                        status: served.status,
+                        headers: served.headers,
+                        body,
+                        http2: false,
+                    });
                 }
             };
             let mut mapped = net::HeaderMap::new();

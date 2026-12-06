@@ -3,8 +3,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::BodyExt;
-use net::{NetError, TransportError, WireRequest, WireResponse};
+use net::{NetError, TransportError, WireRequest};
 
 const SIDECAR_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -13,13 +12,19 @@ pub struct Sidecar {
     address: SocketAddr,
 }
 
+pub struct SidecarResponse {
+    pub status: u16,
+    pub headers: net::HeaderMap,
+    pub body: Bytes,
+}
+
 impl Sidecar {
     #[must_use]
     pub fn new(address: SocketAddr) -> Self {
         Self { address }
     }
 
-    pub fn exchange(&self, request: &WireRequest) -> Result<WireResponse, NetError> {
+    fn exchange_blocking(&self, request: &WireRequest) -> Result<SidecarResponse, NetError> {
         let mut stream = TcpStream::connect_timeout(&self.address, SIDECAR_TIMEOUT)
             .map_err(|error| transport(&format!("sidecar connect: {error}")))?;
         stream
@@ -39,6 +44,14 @@ impl Sidecar {
             .flush()
             .map_err(|error| transport(&format!("sidecar flush: {error}")))?;
         read_response(stream)
+    }
+
+    // https://fetch.spec.whatwg.org/#concept-fetch — a wptserve handler may block for its whole client timeout, and the browser's runtime is single-threaded, so the socket is only read on a blocking thread.
+    pub async fn exchange(&self, request: WireRequest) -> Result<SidecarResponse, NetError> {
+        let sidecar = *self;
+        tokio::task::spawn_blocking(move || sidecar.exchange_blocking(&request))
+            .await
+            .map_err(|error| transport(&format!("sidecar thread: {error}")))?
     }
 }
 
@@ -80,7 +93,7 @@ fn request_head(request: &WireRequest) -> Vec<u8> {
     out
 }
 
-fn read_response(stream: TcpStream) -> Result<WireResponse, NetError> {
+fn read_response(stream: TcpStream) -> Result<SidecarResponse, NetError> {
     let mut reader = BufReader::new(stream);
     let status_line = read_line(&mut reader)?;
     let status = status_line
@@ -126,14 +139,10 @@ fn read_response(stream: TcpStream) -> Result<WireResponse, NetError> {
             .map_err(|error| transport(&format!("sidecar body: {error}")))?;
         body
     };
-    let body = http_body_util::Full::new(Bytes::from(body))
-        .map_err(|infallible| match infallible {})
-        .boxed_unsync();
-    Ok(WireResponse {
+    Ok(SidecarResponse {
         status,
         headers,
-        body,
-        http2: false,
+        body: Bytes::from(body),
     })
 }
 
