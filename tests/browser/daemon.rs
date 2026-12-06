@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -121,6 +122,7 @@ fn overlapping_daemons_share_one_endpoint() {
     assert!(pid_alive(winner_pid));
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_cli(fixture: &Fixture, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_tinybrowser"))
         .args(args)

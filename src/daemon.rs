@@ -369,7 +369,7 @@ async fn serve_inner(
         profile.name().as_str(),
         addr.port()
     );
-    let terminate = TerminateStream::register()?;
+    let signals = ShutdownSignals::register()?;
     let browser = Browser::new(BrowserOptions {
         persistence: ProfilePersistence::File {
             data_home: Some(data_home.to_path_buf()),
@@ -379,7 +379,7 @@ async fn serve_inner(
         carrier: Arc::new(ProcessCarrier::new(sandbox)),
         ..BrowserOptions::default()
     })?;
-    let result = start_serving(&browser, &runtime, &listener, profile, handshake, terminate).await;
+    let result = start_serving(&browser, &runtime, &listener, profile, handshake, signals).await;
     remove_endpoint(&runtime);
     let close = browser.close().await.map_err(DaemonError::from);
     result.and(close)
@@ -391,7 +391,7 @@ async fn start_serving(
     listener: &TcpListener,
     profile: &Profile,
     handshake: &mut Option<HandshakeChannel>,
-    terminate: TerminateStream,
+    signals: ShutdownSignals,
 ) -> Result<(), DaemonError> {
     browser
         .handle()
@@ -413,7 +413,7 @@ async fn start_serving(
     };
     write_endpoint(runtime, &endpoint)?;
     announce_ready(handshake, &endpoint.to_ready(profile.name()));
-    serve_http(listener, browser.handle(), terminate).await?;
+    serve_http(listener, browser.handle(), signals).await?;
     Ok(())
 }
 
@@ -878,11 +878,11 @@ struct CombinedRouter {
 async fn serve_http(
     listener: &TcpListener,
     browser: &BrowserHandle,
-    terminate: TerminateStream,
+    signals: ShutdownSignals,
 ) -> io::Result<()> {
     let bound = listener.local_addr()?;
     let shutdown = Shutdown::new();
-    spawn_signal_watcher(shutdown.clone(), terminate);
+    spawn_signal_watcher(shutdown.clone(), signals);
     let router = CombinedRouter {
         browser: browser.clone(),
         shutdown: shutdown.clone(),
@@ -892,36 +892,52 @@ async fn serve_http(
     server::serve(listener, shutdown, router, serve_request).await
 }
 
-struct TerminateStream {
-    #[cfg(unix)]
-    signal: tokio::signal::unix::Signal,
+#[cfg(unix)]
+struct ShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
 }
 
-impl TerminateStream {
+#[cfg(unix)]
+impl ShutdownSignals {
     fn register() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
-            #[cfg(unix)]
-            signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
         })
     }
 
     async fn recv(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = self.signal.recv().await;
-        }
-        #[cfg(not(unix))]
-        {
-            std::future::pending::<()>().await;
+        tokio::select! {
+            _ = self.interrupt.recv() => {}
+            _ = self.terminate.recv() => {}
         }
     }
 }
 
-fn spawn_signal_watcher(shutdown: Shutdown, mut terminate: TerminateStream) {
+#[cfg(windows)]
+struct ShutdownSignals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+}
+
+#[cfg(windows)]
+impl ShutdownSignals {
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            ctrl_c: tokio::signal::windows::ctrl_c()?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        let _ = self.ctrl_c.recv().await;
+    }
+}
+
+fn spawn_signal_watcher(shutdown: Shutdown, mut signals: ShutdownSignals) {
     tokio::spawn(async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => shutdown.request(),
-            () = terminate.recv() => shutdown.request(),
+            () = signals.recv() => shutdown.request(),
             () = shutdown.wait() => {}
         }
     });
